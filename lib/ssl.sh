@@ -66,7 +66,7 @@ if systemctl is-active --quiet nginx 2>/dev/null; then
     fi
 fi
 if command -v docker >/dev/null 2>&1; then
-    C80="$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(:|0\.0\.0\.0:|\[::\]:)80->' | head -n1 | cut -f1 || true)"
+    C80="$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(^|[[:space:],])([0-9\.:]+|\[::\]|:::):80->[0-9]+/tcp' | head -n1 | cut -f1 || true)"
     if [[ -n "$C80" ]]; then
         if docker stop "$C80" >/dev/null 2>&1; then
             printf '%s\n' "$C80" > /run/just1knode_certbot_stopped_container 2>/dev/null || true
