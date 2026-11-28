@@ -737,8 +737,7 @@ def main():
             listen_block = (
                 "    listen 127.0.0.1:8080 proxy_protocol;\n"
                 if has_vless_tls else
-                "    listen 443 ssl;\n"
-                "    http2 on;\n"
+                "    listen 443 ssl http2;\n"
                 f"    ssl_certificate {c_file};\n"
                 f"    ssl_certificate_key {k_file};\n"
                 "    ssl_protocols TLSv1.2 TLSv1.3;\n"
