@@ -78,6 +78,16 @@ backup_node() {
     log "Создание резервной копии конфигураций Xray в $bak_file..."
     if tar -czf "$bak_file" -C / "${targets[@]}" 2>/dev/null; then
         chmod 600 "$bak_file" 2>/dev/null || true
+        local bak_dir
+        bak_dir="$(dirname "$bak_file")"
+        local retention="${BACKUP_RETENTION_COUNT:-10}"
+        local old_node_backups
+        old_node_backups="$(find "$bak_dir" -maxdepth 1 -name "xray_node_*.tar.gz" -type f 2>/dev/null | sort -r | tail -n +$((retention + 1)) || true)"
+        if [[ -n "$old_node_backups" ]]; then
+            while IFS= read -r f; do
+                [[ -n "$f" ]] && rm -f "$f" 2>/dev/null || true
+            done <<< "$old_node_backups"
+        fi
         log "✔ Резервная копия конфигураций Xray создана: $bak_file"
         echo "$bak_file"
         return 0
@@ -115,8 +125,11 @@ restore_node() {
         fi
         local state_file="${STATE_FILE:-/etc/just1knode/state.json}"
         if [[ -f "$state_file" ]]; then
-            chmod 660 "$state_file" 2>/dev/null || true
+            chmod 640 "$state_file" 2>/dev/null || true
             chown root:xrayapi "$state_file" 2>/dev/null || true
+        fi
+        if declare -f harden_node_permissions >/dev/null 2>&1; then
+            harden_node_permissions >/dev/null 2>&1 || true
         fi
         if command -v systemctl >/dev/null 2>&1; then
             if is_traffic_limit_exceeded; then

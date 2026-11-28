@@ -65,6 +65,14 @@ if systemctl is-active --quiet nginx 2>/dev/null; then
         systemctl stop nginx 2>/dev/null || true
     fi
 fi
+if command -v docker >/dev/null 2>&1; then
+    C80="$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(:|0\.0\.0\.0:|\[::\]:)80->' | head -n1 | cut -f1 || true)"
+    if [[ -n "$C80" ]]; then
+        if docker stop "$C80" >/dev/null 2>&1; then
+            printf '%s\n' "$C80" > /run/just1knode_certbot_stopped_container 2>/dev/null || true
+        fi
+    fi
+fi
 EOF
     chmod +x "${LETSENCRYPT_DIR}/renewal-hooks/pre/05-just1knode-http80.sh"
 
@@ -72,9 +80,17 @@ EOF
 #!/bin/bash
 FLAG="/run/just1knode_certbot_opened_80"
 NGX_FLAG="/run/just1knode_certbot_stopped_nginx"
+CTR_FLAG="/run/just1knode_certbot_stopped_container"
 if [[ -f "$NGX_FLAG" ]]; then
     rm -f "$NGX_FLAG" 2>/dev/null || true
     systemctl start nginx 2>/dev/null || true
+fi
+if [[ -f "$CTR_FLAG" ]]; then
+    C80="$(cat "$CTR_FLAG" 2>/dev/null || true)"
+    rm -f "$CTR_FLAG" 2>/dev/null || true
+    if [[ -n "$C80" ]] && command -v docker >/dev/null 2>&1; then
+        docker start "$C80" >/dev/null 2>&1 || true
+    fi
 fi
 if [[ -f "$FLAG" ]]; then
     rm -f "$FLAG" 2>/dev/null || true
