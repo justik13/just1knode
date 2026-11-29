@@ -433,7 +433,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
-ReadWritePaths=${STATE_DIR} ${XRAY_API_LIB} -${LETSENCRYPT_DIR:-/etc/letsencrypt} -${XRAY_CONFIG_DIR:-/usr/local/etc/xray}
+ReadWritePaths=${STATE_DIR} ${XRAY_API_LIB}
 
 [Install]
 WantedBy=multi-user.target

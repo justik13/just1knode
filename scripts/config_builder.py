@@ -277,8 +277,8 @@ def main():
             "uplinkHTTPMethod": spec["uplinkHTTPMethod"],
             "uplinkDataPlacement": spec["uplinkDataPlacement"],
             "scMaxEachPostBytes": 1000000,
-            "scMaxConcurrentPosts": 1,
-            "scMinPostsIntervalMs": 30,
+            "scMaxConcurrentPosts": 2,
+            "scMinPostsIntervalMs": 10,
             "serverMaxHeaderBytes": 65536,
             "xPaddingObfsMode": True,
             "xPaddingKey": "dc",
@@ -413,21 +413,9 @@ def main():
         used_ports = set()
         used_ports.update({ib.get("port") for ib in cfg["inbounds"] if ib.get("port")})
 
-        std_loc_codes = []
-        seen_std_locs = set()
-        for p in std_bridges_raw:
-            if not isinstance(p, dict):
-                continue
-            lc = clean_code(p.get("location_code") or p.get("code"), "")
-            if lc and lc not in seen_std_locs:
-                seen_std_locs.add(lc)
-                std_loc_codes.append(lc)
-
-        std_location_routes = []
-        std_location_rules = []
         if has_vless_tls:
             c_file, k_file = cert_pair(domain)
-            will_need_nginx = has_xhttp or len(std_loc_codes) > 0
+            will_need_nginx = has_xhttp
             fb_dest = "127.0.0.1:8080" if will_need_nginx else "127.0.0.1:80"
             if not will_need_nginx:
                 fallback80_needed = True
@@ -455,27 +443,6 @@ def main():
                 "sniffing": {"enabled": True, "destOverride": ["tls", "http", "quic"], "routeOnly": True},
             })
             std_inbounds.append("just1k-vless-direct")
-
-            std_next_port = 8105
-            std_xhttp_spec = {
-                "uplinkHTTPMethod": "POST",
-                "uplinkDataPlacement": "body",
-                "xPaddingPlacement": "header",
-            }
-            std_active_clients = active_clients_list(vless_clients, "", revoked_vless)
-            for lc in std_loc_codes:
-                while std_next_port in used_ports:
-                    std_next_port += 1
-                s_port = std_next_port
-                used_ports.add(s_port)
-                s_tag = f"just1k-vless-loc-{lc}"
-                s_path = f"/std/{lc}"
-                cfg["inbounds"].append(
-                    build_xhttp_inbound(s_tag, s_port, s_path, std_xhttp_spec, std_active_clients)
-                )
-                std_inbounds.append(s_tag)
-                std_location_routes.append((s_path, f"xray_std_loc_{lc}", s_port))
-                std_location_rules.append((lc, s_tag))
 
         # CDN XHTTP инбаунды (БИ)
         for cdn_key in active_cdns:
@@ -702,15 +669,7 @@ def main():
             return {"outboundTag": fallback_tag}
 
         std_loc_rules = []
-        # 1. Локационные XHTTP-правила (по инбаундам /std/{lc})
-        for lc, s_tag in std_location_rules:
-            loc_tags = std_tags_by_loc.get(lc) or ([std_outbounds[lc]] if lc in std_outbounds else [])
-            if loc_tags:
-                loc_pref = std_default_by_loc.get(lc) or std_default_tag
-                target_kw = _route_target_for_tags(f"bal-std-{lc}", loc_tags, "just1k-wl-block", loc_pref)
-                std_loc_rules.append({"type": "field", "inboundTag": [s_tag], **target_kw})
-
-        # 2. Локационные правила прямого VLESS TLS (443): строгая маршрутизация по user regex
+        # Локационные правила прямого VLESS TLS (443): строгая маршрутизация по user regex
         for lc, loc_tags in std_tags_by_loc.items():
             if loc_tags:
                 loc_pref = std_default_by_loc.get(lc) or std_default_tag
@@ -771,14 +730,14 @@ def main():
 
         cfg["routing"]["rules"] = rules
 
-        # Nginx HTTP конфигурация для XHTTP (Стандарт + БИ) / /sub/ на ru_hub
-        if has_xhttp or std_location_routes:
+        # Nginx HTTP конфигурация для XHTTP (БИ) / /sub/ на ru_hub
+        if has_xhttp:
             nginx_needed = True
             c_file, k_file = cert_pair(domain)
             listen_block = (
                 "    listen 127.0.0.1:8080 proxy_protocol;\n"
                 if has_vless_tls else
-                "    listen 443 ssl;\n"
+                "    listen 443 ssl http2;\n"
                 f"    ssl_certificate {c_file};\n"
                 f"    ssl_certificate_key {k_file};\n"
                 "    ssl_protocols TLSv1.2 TLSv1.3;\n"
@@ -796,7 +755,7 @@ def main():
             elif ssl_reject_avail:
                 catchall_block = (
                     "server {\n"
-                    "    listen 443 ssl default_server;\n"
+                    "    listen 443 ssl http2 default_server;\n"
                     "    server_name _;\n"
                     "    server_tokens off;\n"
                     "    ssl_reject_handshake on;\n"
@@ -805,7 +764,7 @@ def main():
             else:
                 catchall_block = (
                     "server {\n"
-                    "    listen 443 ssl default_server;\n"
+                    "    listen 443 ssl http2 default_server;\n"
                     "    server_name _;\n"
                     "    server_tokens off;\n"
                     f"    ssl_certificate {c_file};\n"
@@ -898,6 +857,7 @@ def main():
                     "        proxy_read_timeout 86400s;\n"
                     "        proxy_send_timeout 86400s;\n"
                     "        proxy_next_upstream off;\n"
+                    "        access_log off;\n"
                     '        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;\n'
                     '        add_header X-Content-Type-Options "nosniff" always;\n'
                     '        add_header Cache-Control "no-store, no-cache" always;\n'
@@ -921,15 +881,6 @@ def main():
                 if cp and cp not in seen_loc_paths:
                     seen_loc_paths.add(cp)
                     loc_blocks.append(make_xhttp_loc(cp, r_upstream, r_sp))
-            std_upstream_blocks = []
-            for s_path, s_upstream, s_port in std_location_routes:
-                cp = str(s_path).rstrip("/")
-                std_upstream_blocks.append(
-                    f"upstream {s_upstream} {{\n    server 127.0.0.1:{s_port};\n    keepalive 32;\n}}\n"
-                )
-                if cp and cp not in seen_loc_paths:
-                    seen_loc_paths.add(cp)
-                    loc_blocks.append(make_xhttp_loc(cp, s_upstream, {}))
             cdn_doms = [str(state.get("cdn_domain") or "").strip()]
             for ck in active_cdns:
                 m_cfg = modules.get(ck, {})
@@ -938,7 +889,6 @@ def main():
             srv_names = " ".join([x for x in dict.fromkeys([domain] + cdn_doms) if x and x != "-"]) or (domain or "localhost")
             nginx_text = (
                 sub_map_block
-                + "\n".join(std_upstream_blocks)
                 + catchall_block
                 + "server {\n"
                 + listen_block
@@ -1083,7 +1033,6 @@ def main():
 
     elif role == "exit_node":
         c_file, k_file = cert_pair(domain)
-        fallback80_needed = True
         t_uuid = str(state.get("tunnel_uuid") or "").strip()
         if not is_valid_uuid(t_uuid):
             t_uuid = str(uuid_lib.uuid4())

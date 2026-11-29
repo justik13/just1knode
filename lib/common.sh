@@ -153,13 +153,43 @@ install_nginx_if_missing() {
     fi
 }
 
-# Обнаружение Docker-контейнера, слушающего хостовый TCP-порт 80
+# Обнаружение Docker-контейнеров, слушающих хостовый TCP-порт 80 (port-mapping и --network host)
 detect_host_port80_container() {
     command -v docker >/dev/null 2>&1 || return 0
-    local matched
-    matched="$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(^|[[:space:],])([0-9\.:]+|\[::\]|:::):80->[0-9]+/tcp' | head -n 1 || true)"
-    if [[ -n "$matched" ]]; then
-        echo "$matched" | awk -F'\t' '{print $1}'
+    local found="" c_name
+    while IFS= read -r c_name; do
+        [[ -n "$c_name" ]] || continue
+        if ! grep -qxF "$c_name" <<< "$found"; then
+            found="${found}${c_name}"$'\n'
+        fi
+    done < <(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(^|[[:space:],])([0-9\.:]+|\[::\]|:::):80->[0-9]+/tcp' | cut -f1 || true)
+
+    if command -v ss >/dev/null 2>&1; then
+        local p80_pids cid c_meta c_mode c_pid c_pids c_p
+        p80_pids="$(ss -tlnp 2>/dev/null | grep -E ':80[[:space:]]' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)"
+        if [[ -n "$p80_pids" ]]; then
+            for cid in $(docker ps -q 2>/dev/null || true); do
+                c_meta="$(docker inspect --format '{{.Name}}\t{{.HostConfig.NetworkMode}}\t{{.State.Pid}}' "$cid" 2>/dev/null || true)"
+                c_name="$(printf '%s' "$c_meta" | cut -f1 | sed 's|^/||')"
+                c_mode="$(printf '%s' "$c_meta" | cut -f2)"
+                c_pid="$(printf '%s' "$c_meta" | cut -f3)"
+                [[ -n "$c_name" && "$c_mode" == "host" ]] || continue
+                c_pids="$(docker top "$cid" -eo pid 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)"
+                [[ -n "$c_pids" ]] || c_pids="$c_pid"
+                for c_p in $c_pids; do
+                    if grep -qxF "$c_p" <<< "$p80_pids"; then
+                        if ! grep -qxF "$c_name" <<< "$found"; then
+                            found="${found}${c_name}"$'\n'
+                        fi
+                        break
+                    fi
+                done
+            done
+        fi
+    fi
+
+    if [[ -n "$found" ]]; then
+        printf '%s' "$found"
     fi
 }
 

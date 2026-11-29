@@ -51,7 +51,10 @@ deploy_certbot_renewal_hook() {
     cat > "${LETSENCRYPT_DIR}/renewal-hooks/pre/05-just1knode-http80.sh" <<'EOF'
 #!/bin/bash
 FLAG="/run/just1knode_certbot_opened_80"
-rm -f "$FLAG" 2>/dev/null || true
+NGX_FLAG="/run/just1knode_certbot_stopped_nginx"
+CTR_FLAG="/run/just1knode_certbot_stopped_containers"
+LEGACY_CTR_FLAG="/run/just1knode_certbot_stopped_container"
+rm -f "$FLAG" "$NGX_FLAG" "$CTR_FLAG" "$LEGACY_CTR_FLAG" 2>/dev/null || true
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     if ! ufw status 2>/dev/null | grep -qE "(^|[[:space:]])80/tcp[[:space:]]+ALLOW"; then
         if ufw allow 80/tcp comment "certbot temp http-01" >/dev/null 2>&1; then
@@ -61,8 +64,45 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
 fi
 if systemctl is-active --quiet nginx 2>/dev/null; then
     if ss -tlnp 2>/dev/null | grep -q ':80[[:space:]].*nginx'; then
-        touch /run/just1knode_certbot_stopped_nginx 2>/dev/null || true
+        touch "$NGX_FLAG" 2>/dev/null || true
         systemctl stop nginx 2>/dev/null || true
+    fi
+fi
+if command -v docker >/dev/null 2>&1; then
+    STOPPED_CTRS=""
+    while IFS= read -r c_name; do
+        [[ -n "$c_name" ]] || continue
+        if docker stop "$c_name" >/dev/null 2>&1; then
+            STOPPED_CTRS="${STOPPED_CTRS}${c_name}"$'\n'
+        fi
+    done < <(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(^|[[:space:],])([0-9\.:]+|\[::\]|:::):80->[0-9]+/tcp' | cut -f1 || true)
+
+    # Check if any --network host container is still holding port 80
+    if command -v ss >/dev/null 2>&1; then
+        P80_PIDS="$(ss -tlnp 2>/dev/null | grep -E ':80[[:space:]]' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)"
+        if [[ -n "$P80_PIDS" ]]; then
+            for cid in $(docker ps -q 2>/dev/null || true); do
+                C_META="$(docker inspect --format '{{.Name}}\t{{.HostConfig.NetworkMode}}\t{{.State.Pid}}' "$cid" 2>/dev/null || true)"
+                C_NAME="$(printf '%s' "$C_META" | cut -f1 | sed 's|^/||')"
+                C_MODE="$(printf '%s' "$C_META" | cut -f2)"
+                C_PID="$(printf '%s' "$C_META" | cut -f3)"
+                [[ -n "$C_NAME" && "$C_MODE" == "host" ]] || continue
+                C_PIDS="$(docker top "$cid" -eo pid 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)"
+                [[ -n "$C_PIDS" ]] || C_PIDS="$C_PID"
+                for c_p in $C_PIDS; do
+                    if grep -qxF "$c_p" <<< "$P80_PIDS"; then
+                        if docker stop "$C_NAME" >/dev/null 2>&1; then
+                            STOPPED_CTRS="${STOPPED_CTRS}${C_NAME}"$'\n'
+                        fi
+                        break
+                    fi
+                done
+            done
+        fi
+    fi
+
+    if [[ -n "$STOPPED_CTRS" ]]; then
+        printf '%s' "$STOPPED_CTRS" > "$CTR_FLAG" 2>/dev/null || true
     fi
 fi
 EOF
@@ -72,10 +112,23 @@ EOF
 #!/bin/bash
 FLAG="/run/just1knode_certbot_opened_80"
 NGX_FLAG="/run/just1knode_certbot_stopped_nginx"
+CTR_FLAG="/run/just1knode_certbot_stopped_containers"
+LEGACY_CTR_FLAG="/run/just1knode_certbot_stopped_container"
 if [[ -f "$NGX_FLAG" ]]; then
     rm -f "$NGX_FLAG" 2>/dev/null || true
     systemctl start nginx 2>/dev/null || true
 fi
+for cfile in "$CTR_FLAG" "$LEGACY_CTR_FLAG"; do
+    if [[ -f "$cfile" ]]; then
+        while IFS= read -r c_name; do
+            [[ -n "$c_name" ]] || continue
+            if command -v docker >/dev/null 2>&1; then
+                docker start "$c_name" >/dev/null 2>&1 || true
+            fi
+        done < "$cfile"
+        rm -f "$cfile" 2>/dev/null || true
+    fi
+done
 if [[ -f "$FLAG" ]]; then
     rm -f "$FLAG" 2>/dev/null || true
     ufw delete allow 80/tcp >/dev/null 2>&1 || true
@@ -209,7 +262,7 @@ ensure_domain_ssl_auto() {
 
     local ufw_opened_80=0
     local nginx_stopped=0
-    local port80_container=""
+    local port80_containers=""
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
         if ! ufw status 2>/dev/null | grep -E "(^|[[:space:]])80(/tcp)?[[:space:]]+ALLOW" -q; then
             ufw allow 80/tcp comment "just1knode certbot verification" >/dev/null 2>&1 && ufw_opened_80=1
@@ -221,9 +274,13 @@ ensure_domain_ssl_auto() {
             nginx_stopped=0
             systemctl start nginx 2>/dev/null || true
         fi
-        if [[ -n "$port80_container" ]] && command -v docker >/dev/null 2>&1; then
-            docker start "$port80_container" >/dev/null 2>&1 || true
-            port80_container=""
+        if [[ -n "$port80_containers" ]] && command -v docker >/dev/null 2>&1; then
+            local c_name
+            while IFS= read -r c_name; do
+                [[ -n "$c_name" ]] || continue
+                docker start "$c_name" >/dev/null 2>&1 || true
+            done <<< "$port80_containers"
+            port80_containers=""
         fi
         if [[ $ufw_opened_80 -eq 1 ]]; then
             ufw_opened_80=0
@@ -241,10 +298,13 @@ ensure_domain_ssl_auto() {
         fi
     fi
     if command -v detect_host_port80_container >/dev/null 2>&1; then
-        port80_container="$(detect_host_port80_container 2>/dev/null || true)"
-        if [[ -n "$port80_container" ]]; then
-            docker stop "$port80_container" >/dev/null 2>&1 || port80_container=""
-        fi
+        local c_name
+        while IFS= read -r c_name; do
+            [[ -n "$c_name" ]] || continue
+            if docker stop "$c_name" >/dev/null 2>&1; then
+                port80_containers="${port80_containers}${c_name}"$'\n'
+            fi
+        done < <(detect_host_port80_container 2>/dev/null || true)
     fi
 
     log "Запрос SSL-сертификата Let's Encrypt для ${domain} (Standalone ACME)..."

@@ -1629,12 +1629,13 @@ def healthcheck(response: Response) -> Dict[str, Any]:
 
 
 _cpu_stat_lock = threading.Lock()
-_last_cpu_sample: Optional[tuple[int, int]] = None
+_last_cpu_sample: Optional[tuple[int, int, int]] = None
 _last_cpu_percent: Optional[float] = None
+_last_cpu_steal_percent: Optional[float] = None
 
 
-def _read_proc_cpu_times() -> Optional[tuple[int, int]]:
-    """Read aggregate (idle_ticks, total_ticks) from Linux /proc/stat."""
+def _read_proc_cpu_times() -> Optional[tuple[int, int, int]]:
+    """Read aggregate (idle_ticks, total_ticks, steal_ticks) from Linux /proc/stat."""
     try:
         with open("/proc/stat", "r", encoding="ascii", errors="replace") as f:
             first_line = f.readline()
@@ -1651,13 +1652,14 @@ def _read_proc_cpu_times() -> Optional[tuple[int, int]]:
     except ValueError:
         return None
     idle_ticks = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    steal_ticks = vals[7] if len(vals) > 7 else 0
     total_ticks = sum(vals)
-    return idle_ticks, total_ticks
+    return idle_ticks, total_ticks, steal_ticks
 
 
-def _measure_real_cpu_percent() -> Optional[float]:
-    """Compute host CPU utilization (%) from consecutive /proc/stat samples."""
-    global _last_cpu_sample, _last_cpu_percent
+def _measure_real_cpu_percent() -> Optional[tuple[float, float]]:
+    """Compute host (cpu_percent, cpu_steal_pct) from consecutive /proc/stat samples."""
+    global _last_cpu_sample, _last_cpu_percent, _last_cpu_steal_percent
 
     sample = _read_proc_cpu_times()
     if sample is None:
@@ -1666,17 +1668,23 @@ def _measure_real_cpu_percent() -> Optional[float]:
     with _cpu_stat_lock:
         prev = _last_cpu_sample
         prev_pct = _last_cpu_percent
+        prev_steal = _last_cpu_steal_percent
         if prev is not None:
             idle_delta = sample[0] - prev[0]
             total_delta = sample[1] - prev[1]
+            steal_delta = max(0, sample[2] - prev[2])
             if total_delta <= 0:
                 if total_delta < 0:
                     _last_cpu_sample = sample
-                return prev_pct
+                if prev_pct is not None:
+                    return prev_pct, (prev_steal if prev_steal is not None else 0.0)
+                return None
             pct = round(max(0.0, min(100.0, (1.0 - (idle_delta / total_delta)) * 100.0)), 1)
+            steal_pct = round(max(0.0, min(100.0, (steal_delta / total_delta) * 100.0)), 1)
             _last_cpu_sample = sample
             _last_cpu_percent = pct
-            return pct
+            _last_cpu_steal_percent = steal_pct
+            return pct, steal_pct
 
     # First check since process startup: take a short 50ms delta outside the lock.
     time.sleep(0.05)
@@ -1688,14 +1696,19 @@ def _measure_real_cpu_percent() -> Optional[float]:
         base = _last_cpu_sample if _last_cpu_sample is not None else sample
         idle_delta = sample2[0] - base[0]
         total_delta = sample2[1] - base[1]
+        steal_delta = max(0, sample2[2] - base[2])
         _last_cpu_sample = sample2
         if total_delta <= 0:
             if _last_cpu_percent is None:
                 _last_cpu_percent = 0.0
-            return _last_cpu_percent
+            if _last_cpu_steal_percent is None:
+                _last_cpu_steal_percent = 0.0
+            return _last_cpu_percent, _last_cpu_steal_percent
         pct = round(max(0.0, min(100.0, (1.0 - (idle_delta / total_delta)) * 100.0)), 1)
+        steal_pct = round(max(0.0, min(100.0, (steal_delta / total_delta) * 100.0)), 1)
         _last_cpu_percent = pct
-        return pct
+        _last_cpu_steal_percent = steal_pct
+        return pct, steal_pct
 
 
 def _get_system_load_info(disk_usage_info: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -1711,12 +1724,12 @@ def _get_system_load_info(disk_usage_info: Dict[str, Any] | None = None) -> Dict
     except Exception:
         load_1m = 0.0
 
-    real_cpu_percent = _measure_real_cpu_percent()
-    cpu_percent = (
-        real_cpu_percent
-        if real_cpu_percent is not None
-        else round(min(100.0, max(0.0, (load_1m / cpu_cores) * 100.0)), 1)
-    )
+    real_cpu = _measure_real_cpu_percent()
+    cpu_steal_pct = 0.0
+    if real_cpu is not None:
+        cpu_percent, cpu_steal_pct = real_cpu
+    else:
+        cpu_percent = round(min(100.0, max(0.0, (load_1m / cpu_cores) * 100.0)), 1)
 
     ram_used_percent = 0.0
     try:
@@ -1750,10 +1763,21 @@ def _get_system_load_info(disk_usage_info: Dict[str, Any] | None = None) -> Dict
         except Exception:
             disk_pct = 0.0
 
+    inodes_pct = 0.0
+    if hasattr(os, "statvfs"):
+        try:
+            stv = os.statvfs("/")
+            if stv.f_files > 0:
+                inodes_pct = round(((stv.f_files - stv.f_ffree) / stv.f_files) * 100.0, 1)
+        except Exception:
+            inodes_pct = 0.0
+
     return {
         "cpu_percent": cpu_percent,
+        "cpu_steal_pct": cpu_steal_pct,
         "ram_percent": ram_used_percent,
         "disk_percent": disk_pct,
+        "disk_inodes_pct": inodes_pct,
         "load_1m": load_1m,
         "cpu_cores": cpu_cores,
     }
