@@ -262,7 +262,7 @@ ensure_domain_ssl_auto() {
 
     local ufw_opened_80=0
     local nginx_stopped=0
-    local port80_container=""
+    local port80_containers=""
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
         if ! ufw status 2>/dev/null | grep -E "(^|[[:space:]])80(/tcp)?[[:space:]]+ALLOW" -q; then
             ufw allow 80/tcp comment "just1knode certbot verification" >/dev/null 2>&1 && ufw_opened_80=1
@@ -274,9 +274,13 @@ ensure_domain_ssl_auto() {
             nginx_stopped=0
             systemctl start nginx 2>/dev/null || true
         fi
-        if [[ -n "$port80_container" ]] && command -v docker >/dev/null 2>&1; then
-            docker start "$port80_container" >/dev/null 2>&1 || true
-            port80_container=""
+        if [[ -n "$port80_containers" ]] && command -v docker >/dev/null 2>&1; then
+            local c_name
+            while IFS= read -r c_name; do
+                [[ -n "$c_name" ]] || continue
+                docker start "$c_name" >/dev/null 2>&1 || true
+            done <<< "$port80_containers"
+            port80_containers=""
         fi
         if [[ $ufw_opened_80 -eq 1 ]]; then
             ufw_opened_80=0
@@ -294,10 +298,13 @@ ensure_domain_ssl_auto() {
         fi
     fi
     if command -v detect_host_port80_container >/dev/null 2>&1; then
-        port80_container="$(detect_host_port80_container 2>/dev/null || true)"
-        if [[ -n "$port80_container" ]]; then
-            docker stop "$port80_container" >/dev/null 2>&1 || port80_container=""
-        fi
+        local c_name
+        while IFS= read -r c_name; do
+            [[ -n "$c_name" ]] || continue
+            if docker stop "$c_name" >/dev/null 2>&1; then
+                port80_containers="${port80_containers}${c_name}"$'\n'
+            fi
+        done < <(detect_host_port80_container 2>/dev/null || true)
     fi
 
     log "Запрос SSL-сертификата Let's Encrypt для ${domain} (Standalone ACME)..."
