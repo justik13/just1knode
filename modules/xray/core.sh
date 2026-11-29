@@ -359,7 +359,7 @@ EOF
 # Внутри юнита (INVOCATION_ID задан systemd) и без systemd-run — обычный запуск.
 update_node_detached() {
     local target="${1:-all}"
-    if [[ -n "${INVOCATION_ID:-}" ]] || ! command -v systemd-run >/dev/null 2>&1; then
+    if [[ -n "${INVOCATION_ID:-}" ]] || [[ ! -d /run/systemd/system ]] || ! command -v systemd-run >/dev/null 2>&1; then
         update_node "$target"
         return
     fi
@@ -378,20 +378,23 @@ update_node_detached() {
     touch "$log_file" && chmod 600 "$log_file"
     info "Обновление запущено как служба ${unit} (переживёт обрыв SSH). Лог: ${log_file}"
 
-    # systemd-юнит не наследует окружение: пробрасываем переопределения путей, веток и версий
+    # systemd-юнит не наследует окружение: пробрасываем переопределения путей, веток, версий и прокси
     local -a env_args=()
     local env_name
     while IFS= read -r env_name; do
         env_args+=(-E "$env_name")
-    done < <(compgen -e | grep -E '^(JUST1KNODE_|JUST1KBOT_|XRAY_|INSTALL_DIR$|STATE_DIR$|STATE_FILE$|CLIENTS_FILE$|LINKS_FILE$|BACKUP_DIR$|LETSENCRYPT_DIR$|NGINX_CONF_DIR$|SYSTEMD_SYSTEM_DIR$)' || true)
+    done < <(compgen -e | grep -E '^(JUST1KNODE_|JUST1KBOT_|XRAY_|INSTALL_DIR$|STATE_DIR$|STATE_FILE$|CLIENTS_FILE$|LINKS_FILE$|BACKUP_DIR$|BACKUP_RETENTION_COUNT$|LETSENCRYPT_DIR$|NGINX_CONF_DIR$|SYSTEMD_SYSTEM_DIR$|HTTP_PROXY$|HTTPS_PROXY$|http_proxy$|https_proxy$|NO_PROXY$|no_proxy$)' || true)
 
     tail -n 0 -F "$log_file" 2>/dev/null &
     local tail_pid=$!
+    trap 'kill "$tail_pid" 2>/dev/null || true; wait "$tail_pid" 2>/dev/null || true; trap - INT TERM; return 130' INT
+    trap 'kill "$tail_pid" 2>/dev/null || true; wait "$tail_pid" 2>/dev/null || true; trap - INT TERM; return 143' TERM
     local rc=0
     # shellcheck disable=SC2016
     systemd-run --quiet --wait --collect --unit="$unit" "${env_args[@]}" \
         -p StandardOutput="append:${log_file}" -p StandardError=inherit \
         /bin/bash -c ': > "$1" && exec "$2" update "$3"' _ "$log_file" "$bin_path" "$target" || rc=$?
+    trap - INT TERM
     sleep 1
     kill "$tail_pid" 2>/dev/null || true
     wait "$tail_pid" 2>/dev/null || true
