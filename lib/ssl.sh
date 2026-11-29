@@ -78,21 +78,27 @@ if command -v docker >/dev/null 2>&1; then
     done < <(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(^|[[:space:],])([0-9\.:]+|\[::\]|:::):80->[0-9]+/tcp' | cut -f1 || true)
 
     # Check if any --network host container is still holding port 80
-    if command -v ss >/dev/null 2>&1 && ss -tlnp 2>/dev/null | grep -qE ':80[[:space:]]'; then
-        while IFS=$'\t' read -r c_name c_pid; do
-            [[ -n "$c_name" && "$c_pid" =~ ^[1-9][0-9]*$ ]] || continue
-            if ss -tlnp 2>/dev/null | grep ':80[[:space:]]' | grep -qE "pid=${c_pid}[,)]"; then
-                if docker stop "$c_name" >/dev/null 2>&1; then
-                    STOPPED_CTRS="${STOPPED_CTRS}${c_name}"$'\n'
-                fi
-            fi
-        done < <(
+    if command -v ss >/dev/null 2>&1; then
+        P80_PIDS="$(ss -tlnp 2>/dev/null | grep -E ':80[[:space:]]' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)"
+        if [[ -n "$P80_PIDS" ]]; then
             for cid in $(docker ps -q 2>/dev/null || true); do
-                docker inspect --format '{{.Name}}\t{{.HostConfig.NetworkMode}}\t{{.State.Pid}}' "$cid" 2>/dev/null \
-                    | sed 's|^/||' \
-                    | awk -F'\t' '$2 == "host" { print $1 "\t" $3 }' || true
+                C_META="$(docker inspect --format '{{.Name}}\t{{.HostConfig.NetworkMode}}\t{{.State.Pid}}' "$cid" 2>/dev/null || true)"
+                C_NAME="$(printf '%s' "$C_META" | cut -f1 | sed 's|^/||')"
+                C_MODE="$(printf '%s' "$C_META" | cut -f2)"
+                C_PID="$(printf '%s' "$C_META" | cut -f3)"
+                [[ -n "$C_NAME" && "$C_MODE" == "host" ]] || continue
+                C_PIDS="$(docker top "$cid" -eo pid 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)"
+                [[ -n "$C_PIDS" ]] || C_PIDS="$C_PID"
+                for c_p in $C_PIDS; do
+                    if grep -qxF "$c_p" <<< "$P80_PIDS"; then
+                        if docker stop "$C_NAME" >/dev/null 2>&1; then
+                            STOPPED_CTRS="${STOPPED_CTRS}${C_NAME}"$'\n'
+                        fi
+                        break
+                    fi
+                done
             done
-        )
+        fi
     fi
 
     if [[ -n "$STOPPED_CTRS" ]]; then
