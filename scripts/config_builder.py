@@ -755,7 +755,7 @@ def main():
             elif ssl_reject_avail:
                 catchall_block = (
                     "server {\n"
-                    "    listen 443 ssl default_server;\n"
+                    "    listen 443 ssl http2 default_server;\n"
                     "    server_name _;\n"
                     "    server_tokens off;\n"
                     "    ssl_reject_handshake on;\n"
@@ -764,7 +764,7 @@ def main():
             else:
                 catchall_block = (
                     "server {\n"
-                    "    listen 443 ssl default_server;\n"
+                    "    listen 443 ssl http2 default_server;\n"
                     "    server_name _;\n"
                     "    server_tokens off;\n"
                     f"    ssl_certificate {c_file};\n"

@@ -7,6 +7,16 @@ BACKUP_DIR="${BACKUP_DIR:-/var/backups/just1knode}"
 BACKUP_RETENTION_COUNT="${BACKUP_RETENTION_COUNT:-10}"
 LAST_BACKUP_PATH=""
 
+_resolve_backup_retention() {
+    local raw="${BACKUP_RETENTION_COUNT:-10}"
+    if [[ "$raw" =~ ^[1-9][0-9]*$ ]]; then
+        echo "$raw"
+    else
+        warn "Некорректное значение BACKUP_RETENTION_COUNT='${raw}' (ожидается целое >= 1); используется 10."
+        echo "10"
+    fi
+}
+
 if ! declare -f log >/dev/null 2>&1; then
     _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
     if [[ -f "${_lib_dir}/common.sh" ]]; then
@@ -41,8 +51,10 @@ create_backup() {
         # Ограничение накопления резервных копий (Retention Policy)
         local base_name
         base_name="$(basename "$target")"
+        local retention
+        retention="$(_resolve_backup_retention)"
         local old_backups
-        old_backups="$(find "$BACKUP_DIR" -maxdepth 1 -name "${base_name}_*.bak" -type f 2>/dev/null | sort -r | tail -n +$((BACKUP_RETENTION_COUNT + 1)) || true)"
+        old_backups="$(find "$BACKUP_DIR" -maxdepth 1 -name "${base_name}_*.bak" -type f 2>/dev/null | sort -r | tail -n +$((retention + 1)) || true)"
         if [[ -n "$old_backups" ]]; then
             while IFS= read -r f; do
                 [[ -n "$f" ]] && rm -f "$f" 2>/dev/null || true
@@ -80,7 +92,8 @@ backup_node() {
         chmod 600 "$bak_file" 2>/dev/null || true
         local bak_dir
         bak_dir="$(dirname "$bak_file")"
-        local retention="${BACKUP_RETENTION_COUNT:-10}"
+        local retention
+        retention="$(_resolve_backup_retention)"
         local old_node_backups
         old_node_backups="$(find "$bak_dir" -maxdepth 1 -name "xray_node_*.tar.gz" -type f 2>/dev/null | sort -r | tail -n +$((retention + 1)) || true)"
         if [[ -n "$old_node_backups" ]]; then

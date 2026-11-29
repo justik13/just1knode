@@ -51,7 +51,10 @@ deploy_certbot_renewal_hook() {
     cat > "${LETSENCRYPT_DIR}/renewal-hooks/pre/05-just1knode-http80.sh" <<'EOF'
 #!/bin/bash
 FLAG="/run/just1knode_certbot_opened_80"
-rm -f "$FLAG" 2>/dev/null || true
+NGX_FLAG="/run/just1knode_certbot_stopped_nginx"
+CTR_FLAG="/run/just1knode_certbot_stopped_containers"
+LEGACY_CTR_FLAG="/run/just1knode_certbot_stopped_container"
+rm -f "$FLAG" "$NGX_FLAG" "$CTR_FLAG" "$LEGACY_CTR_FLAG" 2>/dev/null || true
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     if ! ufw status 2>/dev/null | grep -qE "(^|[[:space:]])80/tcp[[:space:]]+ALLOW"; then
         if ufw allow 80/tcp comment "certbot temp http-01" >/dev/null 2>&1; then
@@ -61,16 +64,39 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
 fi
 if systemctl is-active --quiet nginx 2>/dev/null; then
     if ss -tlnp 2>/dev/null | grep -q ':80[[:space:]].*nginx'; then
-        touch /run/just1knode_certbot_stopped_nginx 2>/dev/null || true
+        touch "$NGX_FLAG" 2>/dev/null || true
         systemctl stop nginx 2>/dev/null || true
     fi
 fi
 if command -v docker >/dev/null 2>&1; then
-    C80="$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(^|[[:space:],])([0-9\.:]+|\[::\]|:::):80->[0-9]+/tcp' | head -n1 | cut -f1 || true)"
-    if [[ -n "$C80" ]]; then
-        if docker stop "$C80" >/dev/null 2>&1; then
-            printf '%s\n' "$C80" > /run/just1knode_certbot_stopped_container 2>/dev/null || true
+    STOPPED_CTRS=""
+    while IFS= read -r c_name; do
+        [[ -n "$c_name" ]] || continue
+        if docker stop "$c_name" >/dev/null 2>&1; then
+            STOPPED_CTRS="${STOPPED_CTRS}${c_name}"$'\n'
         fi
+    done < <(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | grep -E '(^|[[:space:],])([0-9\.:]+|\[::\]|:::):80->[0-9]+/tcp' | cut -f1 || true)
+
+    # Check if any --network host container is still holding port 80
+    if command -v ss >/dev/null 2>&1 && ss -tlnp 2>/dev/null | grep -qE ':80[[:space:]]'; then
+        while IFS=$'\t' read -r c_name c_pid; do
+            [[ -n "$c_name" && "$c_pid" =~ ^[1-9][0-9]*$ ]] || continue
+            if ss -tlnp 2>/dev/null | grep ':80[[:space:]]' | grep -qE "pid=${c_pid}[,)]"; then
+                if docker stop "$c_name" >/dev/null 2>&1; then
+                    STOPPED_CTRS="${STOPPED_CTRS}${c_name}"$'\n'
+                fi
+            fi
+        done < <(
+            for cid in $(docker ps -q 2>/dev/null || true); do
+                docker inspect --format '{{.Name}}\t{{.HostConfig.NetworkMode}}\t{{.State.Pid}}' "$cid" 2>/dev/null \
+                    | sed 's|^/||' \
+                    | awk -F'\t' '$2 == "host" { print $1 "\t" $3 }' || true
+            done
+        )
+    fi
+
+    if [[ -n "$STOPPED_CTRS" ]]; then
+        printf '%s' "$STOPPED_CTRS" > "$CTR_FLAG" 2>/dev/null || true
     fi
 fi
 EOF
@@ -80,18 +106,23 @@ EOF
 #!/bin/bash
 FLAG="/run/just1knode_certbot_opened_80"
 NGX_FLAG="/run/just1knode_certbot_stopped_nginx"
-CTR_FLAG="/run/just1knode_certbot_stopped_container"
+CTR_FLAG="/run/just1knode_certbot_stopped_containers"
+LEGACY_CTR_FLAG="/run/just1knode_certbot_stopped_container"
 if [[ -f "$NGX_FLAG" ]]; then
     rm -f "$NGX_FLAG" 2>/dev/null || true
     systemctl start nginx 2>/dev/null || true
 fi
-if [[ -f "$CTR_FLAG" ]]; then
-    C80="$(cat "$CTR_FLAG" 2>/dev/null || true)"
-    rm -f "$CTR_FLAG" 2>/dev/null || true
-    if [[ -n "$C80" ]] && command -v docker >/dev/null 2>&1; then
-        docker start "$C80" >/dev/null 2>&1 || true
+for cfile in "$CTR_FLAG" "$LEGACY_CTR_FLAG"; do
+    if [[ -f "$cfile" ]]; then
+        while IFS= read -r c_name; do
+            [[ -n "$c_name" ]] || continue
+            if command -v docker >/dev/null 2>&1; then
+                docker start "$c_name" >/dev/null 2>&1 || true
+            fi
+        done < "$cfile"
+        rm -f "$cfile" 2>/dev/null || true
     fi
-fi
+done
 if [[ -f "$FLAG" ]]; then
     rm -f "$FLAG" 2>/dev/null || true
     ufw delete allow 80/tcp >/dev/null 2>&1 || true
