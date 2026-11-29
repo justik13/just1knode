@@ -394,10 +394,10 @@ update_node_detached() {
     systemd-run --quiet --wait --collect --unit="$unit" "${env_args[@]}" \
         -p StandardOutput="append:${log_file}" -p StandardError=inherit \
         /bin/bash -c ': > "$1" && exec "$2" update "$3"' _ "$log_file" "$bin_path" "$target" || rc=$?
-    trap - INT TERM
     sleep 1
     kill "$tail_pid" 2>/dev/null || true
     wait "$tail_pid" 2>/dev/null || true
+    trap - INT TERM
     return "$rc"
 }
 
