@@ -659,7 +659,7 @@ def main():
                     balancers.append({
                         "tag": bal_tag,
                         "selector": list(tags),
-                        "strategy": {"type": "leastPing"},
+                        "strategy": {"type": "roundRobin"},
                         "fallbackTag": eff_fallback,
                     })
                     observed_tags.update(tags)
@@ -724,7 +724,7 @@ def main():
             cfg["observatory"] = {
                 "subjectSelector": sorted(observed_tags),
                 "probeURL": "https://www.google.com/generate_204",
-                "probeInterval": "30s",
+                "probeInterval": "60s",
                 "enableConcurrency": False,
             }
 

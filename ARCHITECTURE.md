@@ -106,7 +106,7 @@
 - GitHub: архивы и `git ls-remote` для `justik13/just1knode`, релизы `XTLS/Xray-core`, `XTLS/Xray-rules-dat` (`geoip-lite.dat`, `geosite.dat` + `.sha256sum`).
 - Let's Encrypt ACME (`certbot certonly --standalone --http-01-port 80`).
 - Детекция IPv4 (`api.ipify.org`, `ifconfig.me`, `icanhazip.com`) и страны (`ipwho.is`, `ipinfo.io`).
-- Зондирование мостов с `ru_hub` через локальный SOCKS5 (`BRIDGE_PROBE_URLS`) и Xray `observatory` (`probeURL`, `generate_204`) при балансировке `leastPing`.
+- Зондирование мостов с `ru_hub` через локальный SOCKS5 (`BRIDGE_PROBE_URLS`) и Xray `observatory` (`probeURL`, `generate_204`) для health-проверки и `fallbackTag` при балансировке `roundRobin`.
 - `vnstat` — локальный демон учёта трафика хостинга.
 
 **Критичные переменные окружения (имена из кода):**
