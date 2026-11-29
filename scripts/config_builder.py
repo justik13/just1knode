@@ -765,7 +765,7 @@ def main():
             cfg["observatory"] = {
                 "subjectSelector": sorted(observed_tags),
                 "probeURL": "https://www.google.com/generate_204",
-                "probeInterval": "30s",
+                "probeInterval": "60s",
                 "enableConcurrency": False,
             }
 
