@@ -39,7 +39,7 @@
   - `modules/xray/core.sh` — установка/обновление `Xray-core` (SHA-256 + тест конфига + откат), обновление `geoip.dat`/`geosite.dat` (SHA-256 + тест через `XRAY_LOCATION_ASSET`), таймер geodata, двухфазный `update_node`/`update_node_post`.
   - `modules/xray/api.sh` — пользователь/группа `xrayapi`, деплой кода и venv в `/opt/xray-api`, генерация `config.env`, `xray-api.service`, `just1knode-apply.{path,service}`, `harden_node_permissions`.
   - `modules/roles/base.sh` — stub-конфиг Xray, Nginx API `:8444` и fallback `:80`, транзакционное применение `apply_v2_hub_configuration` (с хэш-дедупликацией `.applied_xray_hash` и откатом), `apply_pending_node_updates`, мастер `select_role_wizard` и `change_role_guarded`.
-  - `modules/roles/ru_hub.sh`, `modules/roles/eu_hub.sh`, `modules/roles/exit_node.sh` — ролевые TUI-меню и локальное управление связями/белыми списками.
+  - `modules/roles/ru_hub.sh`, `modules/roles/eu_hub.sh`, `modules/roles/exit_node.sh` — ролевые TUI-меню, read-only просмотр связей и белых списков из `links.json`, сброс `links.json` (на `ru_hub`/`eu_hub`).
   - `modules/transports/vless_tls.sh`, `modules/transports/vless_xhttp.sh` — базовые транспортные модули для `ru_hub`.
   - `modules/transports/cdn_yandex.sh`, `modules/transports/cdn_turboflare.sh` — дочерние CDN-модули (`parent: "vless_xhttp"`) со спецификациями портов, тегов, параметров XHTTP и списков CIDR провайдеров.
 - `scripts/`:

@@ -242,7 +242,7 @@ configure_safe_ufw() {
         cur_role="$(get_state_val "role" "unconfigured" 2>/dev/null || echo "unconfigured")"
     fi
     local has_caddy=0
-    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "just1kbot_caddy"; then
+    if command -v docker >/dev/null 2>&1 && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "just1kbot_caddy"; then
         has_caddy=1
     fi
     local has_port80=0
@@ -772,6 +772,57 @@ for ip in seen:
                 fi
             fi
         done
+
+        if [[ -f "$state_file" ]]; then
+            local missing_legacy_ips=""
+            missing_legacy_ips="$(python3 -c '
+import json, sys
+
+links_path, state_path, mode = sys.argv[1:4]
+def load_d(p):
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def extract_ips(d, keys, arr_keys=()):
+    res = set()
+    for k in keys:
+        vals = d.get(k)
+        if isinstance(vals, list):
+            for x in vals:
+                v = x.get("ip") if isinstance(x, dict) else x
+                s = str(v or "").strip()
+                if s and s != "-":
+                    res.add(s)
+    for ak in arr_keys:
+        vals = d.get(ak)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, dict):
+                    s = str(item.get("ip") or "").strip()
+                    if s and s != "-":
+                        res.add(s)
+    return res
+
+lk = load_d(links_path)
+st = load_d(state_path)
+if mode == "eu_hub":
+    lk_ips = extract_ips(lk, ("allowed_ru_ips",), ("incoming_ru_hubs", "incoming_hubs"))
+    st_ips = extract_ips(st, ("allowed_ru_ips",))
+else:
+    lk_ips = extract_ips(lk, ("allowed_hub_ips", "allowed_ru_ips", "eu_hub_ips"), ("incoming_hubs", "incoming_eu_hubs"))
+    st_ips = extract_ips(st, ("allowed_hub_ips", "allowed_ru_ips"))
+missing = sorted(st_ips - lk_ips)
+if missing:
+    print(", ".join(missing))
+' "$links_file" "$state_file" "$mode" 2>/dev/null || true)"
+            if [[ -n "$missing_legacy_ips" ]]; then
+                warn "Фаервол UFW (${mode}): в state.json найдены legacy IP (${missing_legacy_ips}), отсутствующие в links.json. UFW опирается на links.json (SSOT бота) — проверьте связи в админке бота."
+            fi
+        fi
     }
 
     if [[ "$role" == "ru_hub" ]]; then
@@ -1152,6 +1203,7 @@ cleanup_legacy_traffic_limit() {
     done
     if [[ -e "${systemd_dir}/xray.service.d/traffic-cutoff.conf" ]]; then
         rm -f "${systemd_dir}/xray.service.d/traffic-cutoff.conf" 2>/dev/null || true
+        rmdir "${systemd_dir}/xray.service.d" 2>/dev/null || true
         had_units=1
     fi
     rm -f "${state_dir}"/traffic_limit*.json "${state_dir}/traffic_limit_exceeded" 2>/dev/null || true

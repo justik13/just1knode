@@ -553,7 +553,9 @@ show_status() {
     title "СТАТУС СЕРВЕРНОГО УЗЛА"
 
     local state_file="${STATE_FILE:-/etc/just1knode/state.json}"
-    if [[ -e "$state_file" && ! -r "$state_file" ]]; then
+    local state_dir
+    state_dir="$(dirname "$state_file")"
+    if [[ -d "$state_dir" && ( ! -x "$state_dir" || ! -r "$state_dir" ) ]] || [[ -e "$state_file" && ! -r "$state_file" ]]; then
         error "Нет прав на чтение ${state_file}. Запустите с правами root: sudo just1knode status"
         return 1
     fi
@@ -621,6 +623,10 @@ show_status() {
 }
 
 run_doctor() {
+    if [[ $EUID -ne 0 ]]; then
+        error "Для диагностики требуются права root. Запустите: sudo just1knode doctor"
+        return 1
+    fi
     title "КОМПЛЕКСНАЯ САМОДИАГНОСТИКА (DOCTOR)"
     local failed=0
     local warnings=0
@@ -970,9 +976,9 @@ run_doctor() {
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
         log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
         local bridge_probe_res
-        bridge_probe_res=$(python3 - "${LINKS_FILE:-/etc/just1knode/links.json}" "${STATE_FILE:-/etc/just1knode/state.json}" <<'PYEOF' 2>/dev/null || true
+        bridge_probe_res=$(python3 - "${LINKS_FILE:-/etc/just1knode/links.json}" <<'PYEOF' 2>/dev/null || true
 import json, os, socket, ssl, sys, time
-links_path, state_path = sys.argv[1], sys.argv[2]
+links_path = sys.argv[1]
 targets = []
 if os.path.exists(links_path):
     try:
@@ -1530,12 +1536,11 @@ uninstall_node() {
     echo -e "  8. ${BOLD}Веб-сервер Nginx:${NC} виртуальный хост just1k-origin.conf, conf.d/xhttp-map.conf, just1k-stream443.conf"
     echo -e "     (атомарное восстановление default сайта, если создавалась резервная копия default.user.bak)"
     echo -e "  9. ${BOLD}Let's Encrypt renewal hook:${NC} deploy-скрипт перезапуска служб"
-    echo -e "  10. ${BOLD}Камуфляжный сайт:${NC} /var/www/html/index.html (если создан just1knode)"
-    echo -e "  11. ${BOLD}Конфигурация ядра:${NC} ${JUST1KNODE_SYSCTL_IPV6_CONF:-/etc/sysctl.d/99-disable-ipv6.conf} (восстановление IPv6 в runtime)"
-    echo -e "  12. ${BOLD}Фаервол UFW:${NC} удаление открытых портов (8444, Relay tunnel)"
-    echo -e "  13. ${BOLD}Каталог состояния и бэкапов:${NC} ${STATE_DIR:-/etc/just1knode} (бэкапы в ${BACKUP_DIR:-/var/backups/just1knode} сохраняются без --purge-backups)"
-    echo -e "  14. ${BOLD}Глобальная команда:${NC} /usr/local/bin/just1knode"
-    echo -e "  15. ${BOLD}Директория утилиты:${NC} ${INSTALL_DIR:-/opt/just1knode}"
+    echo -e "  10. ${BOLD}Конфигурация ядра:${NC} ${JUST1KNODE_SYSCTL_IPV6_CONF:-/etc/sysctl.d/99-disable-ipv6.conf} (восстановление IPv6 в runtime)"
+    echo -e "  11. ${BOLD}Фаервол UFW:${NC} удаление открытых портов (8444, Relay tunnel)"
+    echo -e "  12. ${BOLD}Каталог состояния и бэкапов:${NC} ${STATE_DIR:-/etc/just1knode} (бэкапы в ${BACKUP_DIR:-/var/backups/just1knode} сохраняются без --purge-backups)"
+    echo -e "  13. ${BOLD}Глобальная команда:${NC} /usr/local/bin/just1knode"
+    echo -e "  14. ${BOLD}Директория утилиты:${NC} ${INSTALL_DIR:-/opt/just1knode}"
     echo ""
     echo -e "${BOLD}${RED}⚠️  ВНИМАНИЕ: СЕРВЕР ПЕРЕСТАНЕТ ПРИНИМАТЬ VPN-ТРАФИК И ОБСЛУЖИВАТЬ КЛИЕНТОВ!${NC}"
     echo -e "${RED}════════════════════════════════════════════════════════════════════════════════${NC}"
@@ -2012,8 +2017,14 @@ main_menu() {
                 read -rp "Нажмите Enter для продолжения..." || true
                 ;;
             4)
-                update_node_detached "all" || true
-                read -rp "Нажмите Enter для продолжения..." || true
+                if update_node_detached "all"; then
+                    read -rp "Нажмите Enter для перезапуска меню..." || true
+                    local _self="${INSTALL_DIR:-/opt/just1knode}/just1knode.sh"
+                    [[ -x "$_self" ]] || _self="/usr/local/bin/just1knode"
+                    exec "$_self"
+                else
+                    read -rp "Нажмите Enter для продолжения..." || true
+                fi
                 ;;
             5)
                 show_status || true
@@ -2090,7 +2101,7 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0:-}" || -z "${BASH_SOURCE[0]:-}" ]]; then
             update-post)
                 check_root
                 shift
-                update_node_post "${1:-all}" "${2:-0}"
+                update_node_post "${1:-all}"
                 ;;
             update)
                 case "${2:-}" in

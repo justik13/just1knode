@@ -371,6 +371,7 @@ update_node_detached() {
     fi
 
     touch "$log_file" && chmod 600 "$log_file"
+    : > "$log_file"
     info "Обновление запущено как служба ${unit} (переживёт обрыв SSH). Лог: ${log_file}"
 
     # systemd-юнит не наследует окружение: пробрасываем переопределения путей, веток, версий и прокси
@@ -378,7 +379,7 @@ update_node_detached() {
     local env_name
     while IFS= read -r env_name; do
         env_args+=(-E "$env_name")
-    done < <(compgen -e | grep -E '^(JUST1KNODE_|JUST1KBOT_|XRAY_|INSTALL_DIR$|STATE_DIR$|STATE_FILE$|CLIENTS_FILE$|LINKS_FILE$|BACKUP_DIR$|BACKUP_RETENTION_COUNT$|LETSENCRYPT_DIR$|NGINX_CONF_DIR$|SYSTEMD_SYSTEM_DIR$|HTTP_PROXY$|HTTPS_PROXY$|http_proxy$|https_proxy$|NO_PROXY$|no_proxy$)' || true)
+    done < <(compgen -e | grep -E '^(JUST1KNODE_|JUST1KBOT_|XRAY_|FORCE$|INSTALL_DIR$|STATE_DIR$|STATE_FILE$|CLIENTS_FILE$|LINKS_FILE$|BACKUP_DIR$|BACKUP_RETENTION_COUNT$|LETSENCRYPT_DIR$|NGINX_CONF_DIR$|SYSTEMD_SYSTEM_DIR$|HTTP_PROXY$|HTTPS_PROXY$|http_proxy$|https_proxy$|NO_PROXY$|no_proxy$)' | grep -vx 'JUST1KNODE_INTERACTIVE' || true)
 
     tail -n 0 -F "$log_file" 2>/dev/null &
     local tail_pid=$!
@@ -388,7 +389,7 @@ update_node_detached() {
     # shellcheck disable=SC2016
     systemd-run --quiet --wait --collect --unit="$unit" "${env_args[@]}" \
         -p StandardOutput="append:${log_file}" -p StandardError="append:${log_file}" \
-        /bin/bash -c ': > "$1" && bin="$2" && shift 2 && exec "$bin" update "$@"' _ "$log_file" "$bin_path" "$target" "$@" || rc=$?
+        -- /bin/bash -c 'bin="$1" && shift && exec "$bin" update "$@"' _ "$bin_path" "$target" "$@" || rc=$?
     sleep 1
     kill "$tail_pid" 2>/dev/null || true
     wait "$tail_pid" 2>/dev/null || true
@@ -429,8 +430,6 @@ update_node() {
     init_state_dir
     acquire_just1knode_lock
     trap release_just1knode_lock RETURN EXIT
-
-    local is_menu="${1:-0}"
 
     info "1/4. Загрузка исходных модулей из репозитория GitHub..."
     local repo_url="${JUST1KNODE_REPO_URL:-${JUST1KBOT_REPO_URL:-https://github.com/justik13/just1knode}}"
@@ -765,7 +764,7 @@ update_node() {
     if [[ -x "$bin_path" ]]; then
         release_just1knode_lock 2>/dev/null || true
         trap - RETURN EXIT
-        exec "$bin_path" update-post "$target" "${is_menu:-0}"
+        exec "$bin_path" update-post "$target"
     fi
 
     # Защитный fallback (если exec недоступен): повторная загрузка модулей с диска
@@ -784,12 +783,11 @@ update_node() {
         fi
     fi
 
-    update_node_post "$target" "${is_menu:-0}"
+    update_node_post "$target"
 }
 
 update_node_post() {
     local target="${1:-all}"
-    local is_menu="${2:-0}"
 
     check_root
     acquire_just1knode_lock
@@ -845,13 +843,5 @@ update_node_post() {
 
     release_just1knode_lock
     trap - RETURN EXIT
-
-    local node_dir="${INSTALL_DIR:-/opt/just1knode}"
-    local bin_path="${node_dir}/just1knode.sh"
-    [[ -x "$bin_path" ]] || bin_path="/usr/local/bin/just1knode"
-    if [[ "$is_menu" == "1" && -x "$bin_path" && -t 0 ]]; then
-        read -rp "Нажмите Enter для возврата в меню..."
-        exec "$bin_path"
-    fi
 }
 

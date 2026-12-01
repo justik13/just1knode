@@ -140,7 +140,7 @@ EOF
 #!/bin/bash
 systemctl reload nginx 2>/dev/null || true
 
-# Sync renewed certs to Xray TLS directory even if traffic limit is exceeded
+# Sync renewed certs to Xray TLS directory
 XRAY_TLS_DIR="/usr/local/etc/xray/tls"
 STATE_FILE="/etc/just1knode/state.json"
 PRIMARY_DOMAIN=""
