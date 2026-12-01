@@ -552,6 +552,12 @@ ensure_global_symlink() {
 show_status() {
     title "СТАТУС СЕРВЕРНОГО УЗЛА"
 
+    local state_file="${STATE_FILE:-/etc/just1knode/state.json}"
+    if [[ -e "$state_file" && ! -r "$state_file" ]]; then
+        error "Нет прав на чтение ${state_file}. Запустите с правами root: sudo just1knode status"
+        return 1
+    fi
+
     local role
     role="$(get_state_val "role" "unconfigured")"
     echo -e "  Версия just1knode:    ${BOLD}${CYAN}$(node_version_label)${NC}"

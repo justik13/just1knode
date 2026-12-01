@@ -10,24 +10,20 @@
 **Стек:**
 - **Управление узлом:** Bash (`set -euo pipefail`, принудительный UTF-8) + системный `python3` для JSON/атомарных операций и генерации конфигов (`scripts/config_builder.py`).
 - **HTTP-агент `xray-api`:** Python `>=3.12`, FastAPI, Uvicorn, `grpcio`, `protobuf`, Pydantic (`scripts/xray_api/requirements.txt`), запускается в собственном venv `/opt/xray-api/venv`.
-- **Системные компоненты хоста (Linux):** `xray` (зафиксированная версия `XRAY_VERSION_PINNED` с SHA-256 проверкой для `amd64` и `arm64-v8a`), `nginx` (+ `libnginx-mod-stream`), `certbot` (Standalone HTTP-01), `ufw`, `iptables` (`xt_string`, `mark`), `vnstat`.
+- **Системные компоненты хоста (Linux):** `xray` (зафиксированная версия `XRAY_VERSION_PINNED` с SHA-256 проверкой для `amd64` и `arm64-v8a`), `nginx` (+ `libnginx-mod-stream`), `certbot` (Standalone HTTP-01), `ufw`, `iptables` (`xt_string`, `mark`).
 - **Контейнерный стенд:** `Dockerfile` + `docker-entrypoint.sh` поднимают реальный `xray` и `uvicorn` без `systemd`/Nginx.
 
 **Способы запуска и systemd-юниты:**
 - **CLI / TUI:** `just1knode.sh` (на хосте устанавливается в `/opt/just1knode` с симлинком `/usr/local/bin/just1knode`). При запуске через pipe (`curl | bash`) или без `lib/common.sh` рядом выполняет автономный bootstrap из архива GitHub (с защитой от path traversal) и `exec`. Без аргументов открывает `main_menu`; на чистом сервере запускает мастер `ensure_v2_base_stack_installed` с полной очисткой при отмене.
-- **Группы подкоманд CLI:**
-  - установка и роли: `base-install`, `role [select|change]`, `ru-hub`, `eu-hub`, `exit-node`;
-  - транспорты и CDN-модули: `vless-tls`, `vless-xhttp`, `yandex-cdn`, `turboflare`, `module <id>` (`[install|uninstall]`);
-  - эксплуатация и диагностика: `creds`, `apply-pending`, `status`, `doctor`, `heal`, `set-bot-ip`, `limit`, `backup`/`restore`, `--apply-antiabuse`/`remove-antiabuse`, `update [all|core|geo|config]`/`update-post`, `reset`, `uninstall`.
+- **Подкоманды CLI:** `base-install`, `apply-pending`, `status`, `doctor`/`test`, `set-bot-ip`, `--apply-antiabuse`, `update [all|core|geo]`/`update-post`, `reset`, `uninstall`, `version`, `help`.
 - **Systemd-юниты на боевом узле:**
   - `xray.service` (`modules/xray/core.sh`) — `User=root`, `CAP_NET_ADMIN CAP_NET_BIND_SERVICE`, повышенный `LimitNOFILE`.
   - `xray-api.service` (`scripts/xray_api/xray-api.service`, деплой в `modules/xray/api.sh`) — `User=xrayapi`, `UMask=0007`, `uvicorn app:app --host 127.0.0.1 --port 5001 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1`, `ProtectSystem=strict`, `NoNewPrivileges=true`.
   - `just1knode-apply.path` + `just1knode-apply.service` (`scripts/systemd/`) — root-триггер на появление `/etc/just1knode/.apply_pending`, запускает `oneshot` `/usr/local/bin/just1knode apply-pending`.
-  - `just1knode-traffic-limit.timer` + `.service` (`lib/traffic_limit.sh`) — периодически вызывает `just1knode limit check`.
   - `just1knode-geodata.timer` + `.service` (`modules/xray/core.sh`) — еженедельно (только для `ru_hub`) запускает `just1knode update geodata --quiet`.
   - `just1knode-antiabuse.service` (`lib/common.sh`) — `oneshot` при загрузке ОС, восстанавливает цепочку `JUST1KNODE-ANTIABUSE`.
   - `nginx.service.d/limits.conf` (`lib/common.sh`) — drop-in с повышенным `LimitNOFILE`.
-- **Обновление (`just1knode update`):** двухфазное (`update_node` → `exec just1knode.sh update-post`), чтобы auto-heal конфигов, прав, UFW, Xray и geodata выполнялся уже новым кодом на диске; при сбое синхронизации `/opt/just1knode` или `/opt/xray-api` (включая `venv`) выполняется транзакционный откат.
+- **Обновление (`just1knode update`):** detached через transient-юнит `systemd-run` (`just1knode-update`, переживает обрыв SSH) и двухфазное (`update_node` → `exec just1knode.sh update-post`), чтобы auto-heal конфигов, прав, UFW, Xray, geodata и очистка устаревших юнитов выполнялись уже новым кодом на диске; при сбое синхронизации `/opt/just1knode` или `/opt/xray-api` (включая `venv`) выполняется транзакционный откат.
 
 ## 2. Ключевые директории и файлы
 
@@ -38,8 +34,7 @@
   - `lib/module_loader.sh` — динамический загрузчик `modules/transports/*.sh` с изоляцией сбоев (проверка `bash -n`, контракта функций и JSON-метаданных/спецификаций, запись ошибок в `module_errors.json`), общий жизненный цикл CDN-модулей.
   - `lib/builder.sh` — обёртка над `scripts/config_builder.py`: валидация `xray run -test`, выкладка конфигов Xray и Nginx, чистка legacy stream443, `nginx -t` с полным откатом при ошибке.
   - `lib/ssl.sh` — проверка/автовыпуск сертификатов Let's Encrypt (Standalone HTTP-01 с временным открытием `:80` и остановкой Nginx/Docker на `:80`), синхронизация копий в `/usr/local/etc/xray/tls/`, деплой renewal-хуков (`pre`/`post`/`deploy`).
-  - `lib/traffic_limit.sh` — учёт месячного трафика через `vnstat --json m 1`, управление конфигом лимита, таймером и флагом `traffic_limit_exceeded`.
-  - `lib/backup.sh` — файловые бэкапы с ротацией (`BACKUP_RETENTION_COUNT`) и tar-архивация/восстановление `/usr/local/etc/xray` и `/etc/just1knode` (с защитой от path traversal).
+  - `lib/backup.sh` — файловые бэкапы конфигов перед изменениями с ротацией (`BACKUP_RETENTION_COUNT`).
 - `modules/`:
   - `modules/xray/core.sh` — установка/обновление `Xray-core` (SHA-256 + тест конфига + откат), обновление `geoip.dat`/`geosite.dat` (SHA-256 + тест через `XRAY_LOCATION_ASSET`), таймер geodata, двухфазный `update_node`/`update_node_post`.
   - `modules/xray/api.sh` — пользователь/группа `xrayapi`, деплой кода и venv в `/opt/xray-api`, генерация `config.env`, `xray-api.service`, `just1knode-apply.{path,service}`, `harden_node_permissions`.
@@ -64,7 +59,7 @@
 ## 3. Основные потоки и контракт `just1knode` ↔ `just1kbot`
 
 ### Потоки установки и конфигурации
-1. **Bootstrap и роль:** `ensure_v2_base_stack_installed` ставит базовые пакеты, Nginx, sysctl hardening, `vnstat`, Xray со stub-конфигом, `xray-api`, UFW (`BOT_IP` → `8444/tcp`) → вызывает `select_role_wizard` (роль + FQDN → выпуск Let's Encrypt → инициализация `state.json` и `tunnel_uuid` для `eu_hub`/`exit_node`).
+1. **Bootstrap и роль:** `ensure_v2_base_stack_installed` ставит базовые пакеты, Nginx, sysctl hardening, Xray со stub-конфигом, `xray-api`, UFW (`BOT_IP` → `8444/tcp`) → вызывает `select_role_wizard` (роль + FQDN → выпуск Let's Encrypt → инициализация `state.json` и `tunnel_uuid` для `eu_hub`/`exit_node`).
 2. **Сборка и применение конфигов:** `apply_v2_hub_configuration` (`modules/roles/base.sh`) → бэкапит текущие конфиги Xray/Nginx → применяет sysctl и синхронизирует TLS → вызывает `assemble_v2_hub_config` (`lib/builder.sh`) → запускает `scripts/config_builder.py` → проверяет `xray run -test` → атомарно обновляет `config.json` → генерирует `just1k-ru-hub.conf` (или `just1k-fallback80.conf`) + `just1k-xhttp-upstreams.conf` → проверяет `nginx -t` → перезагружает Nginx и перезапускает Xray (только при изменении SHA-256 конфига) → обновляет geodata-таймер, UFW и Anti-Abuse. При сбое `nginx -t` или старта `xray` выполняется откат конфигов.
 3. **Асинхронное обновление топологии от бота:** бот шлёт `PUT /v1/node/links` → `xray-api` валидирует схему, атомарно пишет `links.json` и создаёт `.apply_pending` → `just1knode-apply.path` запускает root-процесс `just1knode apply-pending` → переносит `.apply_pending` в `.apply_running`, выполняет `apply_v2_hub_configuration` (с повторными проходами при новых запросах во время сборки) и фиксирует итог в `last_apply.json`.
 4. **Проксирование подписок (`/sub/`):** на `ru_hub` при сборке `just1k-ru-hub.conf` (активен `vless_xhttp`) и заданном `bot_domain` Nginx проксирует `/sub/` (и кастомный `sub_path_prefix`, если не под `/sub/`) на `https://<bot_domain>` (`proxy_ssl_server_name on`), восстанавливая реальный IP клиента через `geo` (доверенные CIDR активных CDN) + `map` (включая `X-Forwarded-For-Y`) в `X-Real-IP` и `X-Forwarded-For`.
@@ -72,19 +67,18 @@
 ### HTTP-контракт `xray-api` (`just1kbot` → `just1knode`)
 - **Периметр и авторизация:** Nginx терминирует TLS на `:8444` (открыт в UFW строго для `BOT_IP`) и проксирует в `127.0.0.1:5001`. Документация OpenAPI/Swagger отключена. Все `/v1/*` требуют заголовок `X-API-Key` (`secrets.compare_digest` с `XRAY_API_KEY`). При серии ошибок авторизации с одного IP возвращается `429` + `Retry-After` с временной блокировкой. Успешный `/v1/*` запрос обновляет `bot_status.json` с троттлингом.
 - **`GET /healthz`, `GET /health`** (без `X-API-Key`): fail-closed liveness/readiness (`200` или `503` при падении Xray/gRPC или `epoch_synced=false`), возвращает только `{ok, status, service, xray_running, grpc_ok, epoch_synced}` без секретов.
-- **`GET /v1/health`** (auth): полный health + auto-discovery + телеметрия. Fail-closed `503` при сбое Xray/gRPC, порче `clients.json` или рассинхронизации эпохи. Возвращает метаданные узла (`role`, `country_code`, `domain`, `cdn_domain`, `cdn_domains`, `sub_path_prefix`, `secret_base_path`, `bridge_uuid`, `modules`, `module_errors`, `last_apply`, `ssl_cert`, `links`, `sni_routes`, `xhttp_locations`, `inbounds`, `traffic_limit`, `bot_connected`, `bot_last_seen_at`, `system_load`) и health-поля (`xray_running`, `grpc_ok`, `active_clients_count`, `services`, `capabilities`, `node_epoch`, `boot_id`, `starttime`, `sync_status`, `synchronized`, `last_synced_at`, `disk_usage`, на `ru_hub` также `bridge_health`).
+- **`GET /v1/health`** (auth): полный health + auto-discovery + телеметрия. Fail-closed `503` при сбое Xray/gRPC, порче `clients.json` или рассинхронизации эпохи. Возвращает метаданные узла (`role`, `country_code`, `domain`, `cdn_domain`, `cdn_domains`, `sub_path_prefix`, `secret_base_path`, `bridge_uuid`, `modules`, `module_errors`, `last_apply`, `ssl_cert`, `links`, `sni_routes`, `xhttp_locations`, `inbounds`, `bot_connected`, `bot_last_seen_at`, `system_load`) и health-поля (`xray_running`, `grpc_ok`, `active_clients_count`, `services`, `capabilities`, `node_epoch`, `boot_id`, `starttime`, `sync_status`, `synchronized`, `last_synced_at`, `disk_usage`, на `ru_hub` также `bridge_health`).
 - **`GET /v1/node/status`** (auth): read-only метаданные узла (без health-полей).
 - **`PUT /v1/node/links`** (auth): тело `NodeLinksUpdateRequest` (`standard`, `bi`, `probe_bridges`, `exit_nodes`, `allowed_ru_ips`, `allowed_hub_ips`, `incoming_ru_hubs`, `incoming_hubs`, `routes`). Сохраняет `links.json` и ставит `.apply_pending` (если содержимое совпало и `last_apply.json.ok == true` или apply уже идёт — возвращает `unchanged: true`).
 - **`GET /v1/traffic/snapshot`** (auth): на `eu_hub`/`exit_node` возвращает хостовые счётчики `/proc/net/dev` и `users: {}`. На `ru_hub` делает double-checked чтение эпохи до/после gRPC `QueryStats(pattern="user>>>", reset=False)` (fallback: `GetUsersStats`, с ретраями; при дрейфе эпохи — `503`, при сбое gRPC — `502`). Возвращает `node_epoch`, `boot_id`, `starttime`, `timestamp`, `users`, `users_by_service` (`vless` по `:std`, `white_internet` по `:wi`, агрегация по `email.split(":")[0]`), `host_tx_bytes`, `host_rx_bytes`.
-- **`POST /v1/clients/sync` и `POST /v1/clients`** (auth): тело `ClientSyncRequest` (`client_id`/`uuid`, `desired_state`/`state`/`is_active`, `version`, `email`, `expected_node_epoch`, `idempotency_key`, `service`: `"vless"|"white_internet"|"wl"`).
+- **`POST /v1/clients/sync`** (auth): тело `ClientSyncRequest` (`client_id`/`uuid`, `desired_state`/`state`/`is_active`, `version`, `email`, `expected_node_epoch`, `idempotency_key`, `service`: `"vless"|"white_internet"|"wl"`).
   - На `eu_hub`/`exit_node` — no-op (`status: "success"`, `inbounds: []`).
   - Двухфазный epoch fencing: проверка `expected_node_epoch` до мутации (`412`) и неизменности эпохи после (`412`).
   - Монотонный per-service version fencing: устаревшая версия или tombstone → `200` с `result: "already_newer"`, `fenced: true`.
   - Долговременная идемпотентность (`idempotency_key` в SQLite с проверкой совпадения параметров → `409` при конфликте, валидация против эпохи и `client_store`).
   - Применение через gRPC `HandlerService.AlterInbound` (`AddUserOperation` / `RemoveUserOperation`), read-after-write проверка и откат RAM Xray при частичном сбое, ошибке верификации или ошибке записи `clients.json` (`500`).
 - **`POST /v1/clients/batch-sync`** (auth): тело `ClientBatchSyncRequest` (`clients`). Выполняется под `_state_mutation_lock`, сохраняет `clients.json` одной атомарной записью (при сбое диска откатывает все gRPC-мутации), возвращает `{status: "ok"|"partial", succeeded, failed}`.
-- **`DELETE /v1/clients/{uuid}`** (auth, query: `version`, `service`): удаляет клиента из целевых инбаундов, проверяет эпоху (`412`), пишет `tombstone` в `clients.json` и очищает `idempotency.db` по `client_id`.
-- **`POST /v1/clients/inventory` и `GET /v1/clients/inventory`** (auth, опционально `InventoryRequest`: `client_ids`, `service`): возвращает `node_epoch`, `managed_inbounds`, `inventory` (`observed_state`: `"active"|"disabled"|"partial"`, `inbounds`, `all_inbounds_matched`, `version`). Без `client_ids` включает активных и недавних неактивных/tombstoned клиентов.
+- **`POST /v1/clients/inventory`** (auth, опционально `InventoryRequest`: `client_ids`, `service`): возвращает `node_epoch`, `managed_inbounds`, `inventory` (`observed_state`: `"active"|"disabled"|"partial"`, `inbounds`, `all_inbounds_matched`, `version`). Без `client_ids` включает активных и недавних неактивных/tombstoned клиентов.
 
 ## 4. Хранение данных, внешние интеграции и переменные окружения
 
@@ -97,7 +91,7 @@
   - `links.json` (`660`) + `.lock` — связи топологии от админки бота.
   - `idempotency.db` (+ WAL, `660`) — SQLite-кэш идемпотентных операций.
   - `.apply_pending` (`660`), `.apply_running` (`644`), `last_apply.json` (`644`), `.applied_xray_hash` (`644`).
-  - `bot_status.json` (`640`), `module_errors.json` (`640`), `traffic_limit.json` (`640`), `traffic_limit_exceeded` (флаг).
+  - `bot_status.json` (`640`), `module_errors.json` (`640`).
 - Xray: `/usr/local/bin/xray`, `/usr/local/etc/xray/config.json` (`640 root:xrayapi`), `/usr/local/etc/xray/tls/`, `/usr/local/share/xray/{geoip.dat,geosite.dat}`.
 - Nginx и SSL: `/etc/nginx/sites-{available,enabled}/{just1k-vless-api,just1k-ru-hub,just1k-fallback80}.conf`, `/etc/nginx/conf.d/just1k-xhttp-upstreams.conf`, `/etc/nginx/fallback_ssl/`, `/etc/letsencrypt/live/<domain>/`, `/etc/letsencrypt/renewal-hooks/{pre,post,deploy}/`.
 - Система и бэкапы: `/etc/sysctl.d/99-disable-ipv6.conf`, `/etc/modules-load.d/just1knode.conf`, `/etc/ufw/sysctl.conf`, `/var/backups/just1knode/`, `/run/lock/just1knode/just1knode.lock`, флаги `/run/just1knode_*`.
@@ -107,7 +101,6 @@
 - Let's Encrypt ACME (`certbot certonly --standalone --http-01-port 80`).
 - Детекция IPv4 (`api.ipify.org`, `ifconfig.me`, `icanhazip.com`) и страны (`ipwho.is`, `ipinfo.io`).
 - Зондирование мостов с `ru_hub` через локальный SOCKS5 (`BRIDGE_PROBE_URLS`) и Xray `observatory` (`probeURL`, `generate_204`) для health-проверки и `fallbackTag` при балансировке `roundRobin`.
-- `vnstat` — локальный демон учёта трафика хостинга.
 
 **Критичные переменные окружения (имена из кода):**
 - `xray-api` (`/etc/xray-api/config.env`, `scripts/xray_api/*`): `XRAY_API_KEY`, `XRAY_GRPC_HOST`, `XRAY_GRPC_PORT`, `XRAY_CONFIG_PATH`, `CLIENTS_FILE_PATH`, `STATE_FILE_PATH`, `LINKS_FILE_PATH`, `APPLY_PENDING_PATH`, `MODULE_ERRORS_PATH`, `EPOCH_FILE_PATH`, `EPOCH_LOCK_PATH`, `IDEMPOTENCY_DB_PATH`, `CDN_DOMAIN`, `WHITE_INTERNET_CDN_DOMAIN`, `WHITE_INTERNET_PATH`, `WHITE_INTERNET_SUB_PATH_PREFIX`, `XRAY_INBOUND_TAGS`, `SSL_CERT_PATH`, `XRAY_TLS_DIR`, `LETSENCRYPT_DIR`, `BRIDGE_PROBE_INTERVAL`, `BRIDGE_PROBE_TIMEOUT`, `BRIDGE_PROBE_MIN_BYTES`, `BRIDGE_PROBE_URLS`.
@@ -128,9 +121,9 @@
    - `sync_xhttp_upstreams_conf` (`lib/common.sh`) строит `just1k-xhttp-upstreams.conf`, парся **уже записанный** `/usr/local/etc/xray/config.json`, поэтому порядок в `lib/builder.sh` нельзя менять: `config_builder.py` → `xray run -test` → запись `config.json` → `sync_xhttp_upstreams_conf` → `nginx -t`.
 5. **Zero-Leak, Zero-Trust, TLS мостов и связка `mark=255` ↔ `iptables`:**
    - На `ru_hub` `outbounds[0]` обязан быть `just1k-wl-block` (blackhole): зарубежный трафик без моста блокируется, в `direct` идёт только RU-трафик (`geosite:category-ru`, `geosite:tld-ru`, `domain:ru/su/xn--p1ai`, `geoip:ru`).
-   - На `eu_hub` `freedom` запрещён; на `eu_hub` и `exit_node` порт `443` закрыт в UFW для мира (whitelist IP из `state.json` и `links.json`), а клиентские API-операции являются no-op.
+   - На `eu_hub` `freedom` запрещён; на `eu_hub` и `exit_node` порт `443` закрыт в UFW для мира (whitelist IP управляется ботом через `links.json`), а клиентские API-операции являются no-op.
    - `freedom`-outbounds в `config_builder.py` выставляют `sockopt.mark=255` и `domainStrategy=UseIPv4`; цепочка `JUST1KNODE-ANTIABUSE` в `lib/common.sh` дропает пакеты с `--mark 255` в приватные/loopback CIDR (защита от SSRF).
-   - Для всех bridge-узлов обязателен FQDN в `sni` (голый IP отклоняется и в `schemas.py`, и в `config_builder.py`). Плечо `ru_hub` → `eu_hub` использует `fingerprint: "firefox"`, `eu_hub` → `exit_node` — `fingerprint: "unsafe"`; при наличии `/usr/local/share/ca-certificates/just1k-internal-ca.crt` или `/etc/just1knode/ca.crt` подключается внутренний CA для проверки TLS мостов.
+   - Для всех bridge-узлов обязателен FQDN в `sni` (голый IP отклоняется и в `schemas.py`, и в `config_builder.py`). Плечо `ru_hub` → `eu_hub` использует `fingerprint: "firefox"`, `eu_hub` → `exit_node` — `fingerprint: "unsafe"`.
 6. **Иерархия модулей, Fault Isolation и смена роли:**
    - `cdn_yandex` и `cdn_turboflare` зависят от родителя `vless_xhttp` (нельзя установить CDN без `vless_xhttp` и нельзя удалить `vless_xhttp` при активном CDN).
    - `change_role_guarded` запрещает смену роли при `count_enabled_modules > 0`.
@@ -139,5 +132,4 @@
    - `apply_v2_hub_configuration` пропускает `systemctl restart xray`, если SHA-256 нового `config.json` совпадает с `.applied_xray_hash` и `xray` активен.
    - При перезапуске `xray` смена `(pid, starttime)` создаёт новую `node_epoch`, после чего `xray-api` инвалидирует `_active_users` и восстанавливает активных клиентов из `clients.json` (не SSOT, а ephemeral crash-recovery hint; при сбоях восстановления действует cooldown).
    - На `ru_hub` фоновый SOCKS5-зонд (`_bridge_probe_loop`) проверяет мосты `eu_hub` строго последовательно с контролем минимального объёма ответа (`BRIDGE_PROBE_MIN_BYTES`, защита от тихого зависания ТСПУ) и автоматически пропускает цикл во время `.apply_pending`/`.apply_running`.
-8. **Инвариант `traffic_limit_exceeded`:** `lib/traffic_limit.sh` не создаёт systemd drop-in в `xray.service.d`, а использует файл-флаг `/etc/just1knode/traffic_limit_exceeded`. При его наличии конфиги/бинарники/сертификаты/гео-базы обновляются без запуска `xray`.
-9. **Fail-closed защита от порчи и symlink PrivEsc:** `lib/state.sh`, `scripts/config_builder.py` и `ClientStore` отказываются перезаписывать повреждённые JSON-файлы; `harden_node_permissions` и `init_state_dir` удаляют неожиданные симлинки на конфигах/state-файлах; `config_builder.py` и `schemas.py` отклоняют небезопасные пути Nginx (`..`, зарезервированные `/sub`, `/std`, `/none` для `secret_base_path`).
+8. **Fail-closed защита от порчи и symlink PrivEsc:** `lib/state.sh`, `scripts/config_builder.py` и `ClientStore` отказываются перезаписывать повреждённые JSON-файлы; `harden_node_permissions` и `init_state_dir` удаляют неожиданные симлинки на конфигах/state-файлах; `config_builder.py` и `schemas.py` отклоняют небезопасные пути Nginx (`..`, зарезервированные `/sub`, `/std`, `/none` для `secret_base_path`).
