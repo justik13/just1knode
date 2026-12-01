@@ -239,8 +239,6 @@ source "${SCRIPT_DIR}/lib/backup.sh"
 source "${SCRIPT_DIR}/lib/state.sh"
 # shellcheck source=lib/ssl.sh
 source "${SCRIPT_DIR}/lib/ssl.sh"
-# shellcheck source=lib/traffic_limit.sh
-source "${SCRIPT_DIR}/lib/traffic_limit.sh"
 # shellcheck source=lib/module_loader.sh
 source "${SCRIPT_DIR}/lib/module_loader.sh"
 # shellcheck source=lib/builder.sh
@@ -455,7 +453,7 @@ ensure_v2_base_stack_installed() {
     echo -e "  Обнаружен чистый сервер без развернутого API-агента.\n"
     echo -e "  Будут установлены и настроены:"
     echo -e "    • Базовые пакеты, Nginx и sysctl hardening (BBR, без IPv6, ICMP Stealth)"
-    echo -e "    • Служба учета трафика vnstat и ядро Xray (SHA-256) со stub-конфигом"
+    echo -e "    • Ядро Xray (SHA-256) со stub-конфигом"
     echo -e "    • Агент управления xray-api (порт 8444 HTTPS с защитой UFW по BOT_IP)\n"
 
     local confirm=""
@@ -477,7 +475,6 @@ ensure_v2_base_stack_installed() {
     install_base_deps
     install_nginx_if_missing
     apply_node_sysctl_hardening
-    ensure_vnstat || true
     install_xray_binaries
     ensure_xray_stub_config
     deploy_xray_systemd_service
@@ -554,8 +551,14 @@ ensure_global_symlink() {
 
 show_status() {
     title "СТАТУС СЕРВЕРНОГО УЗЛА"
-    check_root
-    init_state_dir
+
+    local state_file="${STATE_FILE:-/etc/just1knode/state.json}"
+    local state_dir
+    state_dir="$(dirname "$state_file")"
+    if [[ -d "$state_dir" && ( ! -x "$state_dir" || ! -r "$state_dir" ) ]] || [[ -e "$state_file" && ! -r "$state_file" ]]; then
+        error "Нет прав на чтение ${state_file}. Запустите с правами root: sudo just1knode status"
+        return 1
+    fi
 
     local role
     role="$(get_state_val "role" "unconfigured")"
@@ -573,7 +576,6 @@ show_status() {
         echo -e "  BOT_IP:               ${CYAN}${bot_ip}${NC}"
         echo -e "  Статус бота:          $(get_bot_connection_label)"
         echo -e "  SSL:                  $(get_ssl_header_summary)"
-        echo -e "  Трафик:               $(get_traffic_limit_summary)"
         if [[ "$role" == "ru_hub" ]]; then
             echo -e "\n  Транспорты:"
             echo -e "    VLESS TLS:          $(vless_tls_status_label)"
@@ -618,15 +620,13 @@ show_status() {
             echo -e "    ${RED}● ${BROKEN_MODULE_IDS[$idx]}${NC}: ${BROKEN_MODULE_REASONS[$idx]}"
         done
     fi
-
-    if [[ "$role" != "unconfigured" ]] && declare -f show_traffic_limit_status >/dev/null 2>&1; then
-        if [[ -f "${TRAFFIC_LIMIT_CONFIG:-${STATE_DIR:-/etc/just1knode}/traffic_limit.json}" ]] || command -v vnstat >/dev/null 2>&1; then
-            show_traffic_limit_status
-        fi
-    fi
 }
 
 run_doctor() {
+    if [[ $EUID -ne 0 ]]; then
+        error "Для диагностики требуются права root. Запустите: sudo just1knode doctor"
+        return 1
+    fi
     title "КОМПЛЕКСНАЯ САМОДИАГНОСТИКА (DOCTOR)"
     local failed=0
     local warnings=0
@@ -653,9 +653,6 @@ run_doctor() {
     for srv in "${services_to_check[@]}"; do
         if systemctl is-active --quiet "$srv" 2>/dev/null; then
             echo -e "  ${GREEN}✔${NC} Служба $srv активна"
-        elif [[ ( "$srv" == "xray" || "$srv" == "xray-api" ) && -f "${STATE_DIR:-/etc/just1knode}/traffic_limit_exceeded" ]]; then
-            echo -e "  ${YELLOW}!${NC} Служба $srv остановлена по превышению лимита трафика"
-            warnings=$((warnings + 1))
         elif systemctl is-failed --quiet "$srv" 2>/dev/null; then
             echo -e "  ${RED}✗${NC} Служба $srv в состоянии FAILED (ошибка запуска или start-limit-hit)"
             failed=$((failed + 1))
@@ -690,24 +687,19 @@ run_doctor() {
     # gRPC проверяется на всех настроенных v2-ролях
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" || "$role" == "exit_node" ]]; then
         log "2. Проверка gRPC порта Xray (127.0.0.1:10085)..."
-        if is_traffic_limit_exceeded; then
-            echo -e "  ${YELLOW}!${NC} gRPC сокет Xray не проверялся (Xray остановлен по лимиту трафика)"
-            warnings=$((warnings + 1))
-        else
-            local grpc_ok=0
-            for _ in 1 2 3; do
-                if python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 10085), timeout=2); s.close()" 2>/dev/null; then
-                    grpc_ok=1
-                    break
-                fi
-                sleep 0.5
-            done
-            if [[ $grpc_ok -eq 1 ]]; then
-                echo -e "  ${GREEN}✔${NC} gRPC сокет Xray отвечает"
-            else
-                echo -e "  ${RED}✗${NC} gRPC сокет Xray недоступен (127.0.0.1:10085)"
-                failed=$((failed + 1))
+        local grpc_ok=0
+        for _ in 1 2 3; do
+            if python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 10085), timeout=2); s.close()" 2>/dev/null; then
+                grpc_ok=1
+                break
             fi
+            sleep 0.5
+        done
+        if [[ $grpc_ok -eq 1 ]]; then
+            echo -e "  ${GREEN}✔${NC} gRPC сокет Xray отвечает"
+        else
+            echo -e "  ${RED}✗${NC} gRPC сокет Xray недоступен (127.0.0.1:10085)"
+            failed=$((failed + 1))
         fi
     fi
 
@@ -981,6 +973,96 @@ run_doctor() {
         warnings=$((warnings + 1))
     fi
 
+    if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
+        log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
+        local bridge_probe_res
+        bridge_probe_res=$(python3 - "${LINKS_FILE:-/etc/just1knode/links.json}" <<'PYEOF' 2>/dev/null || true
+import json, os, socket, ssl, sys, time
+links_path = sys.argv[1]
+targets = []
+if os.path.exists(links_path):
+    try:
+        links = json.load(open(links_path, encoding="utf-8"))
+        link_groups = [
+            ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
+            ("bi", ((links.get("bi") or {}).get("bridges") if isinstance(links.get("bi"), dict) else None)),
+            ("bridges", links.get("bridges")),
+            ("exit_nodes", links.get("exit_nodes")),
+        ]
+        seen_link_keys = set()
+        for bucket, items in link_groups:
+            for item in (items or []):
+                if isinstance(item, dict) and item.get("ip"):
+                    k_tp = (str(item["ip"]).strip(), int(item.get("port") or 443), str(item.get("sni") or "").strip())
+                    if k_tp in seen_link_keys:
+                        continue
+                    seen_link_keys.add(k_tp)
+                    targets.append((
+                        item.get("name") or item.get("code") or bucket,
+                        item.get("code") or bucket,
+                        k_tp[0],
+                        k_tp[1],
+                        k_tp[2],
+                    ))
+    except Exception:
+        pass
+ssl_ctx = ssl.create_default_context()
+for name, code, ip, port, sni in targets:
+    t0 = time.perf_counter()
+    try:
+        raw_sock = socket.create_connection((ip, port), timeout=5.0)
+        if sni:
+            with ssl_ctx.wrap_socket(raw_sock, server_hostname=sni) as tls_sock:
+                tls_sock.settimeout(5.0)
+        else:
+            raw_sock.close()
+        rtt = round((time.perf_counter() - t0) * 1000, 1)
+        print(f"OK\t{name}\t{code}\t{ip}\t{port}\t{rtt}")
+    except Exception as e:
+        print(f"FAIL\t{name}\t{code}\t{ip}\t{port}\t{e}")
+PYEOF
+        )
+        if [[ -n "$bridge_probe_res" ]]; then
+            while IFS=$'\t' read -r p_stat p_name p_code p_ip p_port p_val; do
+                if [[ "$p_stat" == "OK" ]]; then
+                    echo -e "  ${GREEN}✔${NC} Мост '$p_name' ($p_code: $p_ip:$p_port) доступен (TLS RTT: ${p_val}ms)"
+                else
+                    echo -e "  ${RED}✗${NC} Мост '$p_name' ($p_code: $p_ip:$p_port) НЕ ОТВЕЧАЕТ (${p_val:-timeout})!"
+                    failed=$((failed + 1))
+                fi
+            done <<< "$bridge_probe_res"
+        else
+            echo -e "  ${YELLOW}i${NC} Связи (мосты / транзитные узлы) для роли $role не настроены"
+        fi
+        if [[ "$role" == "ru_hub" ]] && [[ -f "${XRAY_API_CONFIG_ENV:-/etc/xray-api/config.env}" ]]; then
+            local _bh_warn
+            _bh_warn=$(python3 - "${XRAY_API_CONFIG_ENV:-/etc/xray-api/config.env}" <<'PYEOF' 2>/dev/null || true
+import json, urllib.request
+env_p = __import__("sys").argv[1]
+key = ""
+with open(env_p, "r", encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if line.startswith("XRAY_API_KEY="):
+            key = line.split("=", 1)[1].strip()
+            break
+if key:
+    req = urllib.request.Request("http://127.0.0.1:5001/v1/health", headers={"X-API-Key": key})
+    with urllib.request.urlopen(req, timeout=3.0) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    for ip, info in (data.get("bridge_health") or {}).items():
+        if isinstance(info, dict) and info.get("ok") is False:
+            print(f"{ip}\t{info.get('error') or 'failed'}\t{info.get('bytes_read', 0)}")
+PYEOF
+            )
+            if [[ -n "$_bh_warn" ]]; then
+                while IFS=$'\t' read -r _bip _berr _bbytes; do
+                    echo -e "  ${YELLOW}!${NC} Bridge payload-probe ${_bip}: ${_berr} (bytes_read=${_bbytes})"
+                    warnings=$((warnings + 1))
+                done <<< "$_bh_warn"
+            fi
+        fi
+    fi
+
     if [[ "$role" == "ru_hub" ]] && is_module_enabled "vless_xhttp" 2>/dev/null; then
         local bot_dom_val sub_prefix check_target
         bot_dom_val="$(get_state_val "bot_domain" "")"
@@ -1244,109 +1326,13 @@ PYEOF
         done
     fi
 
-    if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
-        log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
-        local bridge_probe_res
-        bridge_probe_res=$(python3 - "${LINKS_FILE:-/etc/just1knode/links.json}" "${STATE_FILE:-/etc/just1knode/state.json}" <<'PYEOF' 2>/dev/null || true
-import json, os, socket, ssl, sys, time
-links_path, state_path = sys.argv[1], sys.argv[2]
-targets = []
-if os.path.exists(links_path):
-    try:
-        links = json.load(open(links_path, encoding="utf-8"))
-        link_groups = [
-            ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
-            ("bi", ((links.get("bi") or {}).get("bridges") if isinstance(links.get("bi"), dict) else None)),
-            ("bridges", links.get("bridges")),
-            ("exit_nodes", links.get("exit_nodes")),
-        ]
-        seen_link_keys = set()
-        for bucket, items in link_groups:
-            for item in (items or []):
-                if isinstance(item, dict) and item.get("ip"):
-                    k_tp = (str(item["ip"]).strip(), int(item.get("port") or 443), str(item.get("sni") or "").strip())
-                    if k_tp in seen_link_keys:
-                        continue
-                    seen_link_keys.add(k_tp)
-                    targets.append((
-                        item.get("name") or item.get("code") or bucket,
-                        item.get("code") or bucket,
-                        k_tp[0],
-                        k_tp[1],
-                        k_tp[2],
-                    ))
-    except Exception:
-        pass
-ssl_ctx = ssl.create_default_context()
-for name, code, ip, port, sni in targets:
-    t0 = time.perf_counter()
-    try:
-        raw_sock = socket.create_connection((ip, port), timeout=5.0)
-        if sni:
-            with ssl_ctx.wrap_socket(raw_sock, server_hostname=sni) as tls_sock:
-                tls_sock.settimeout(5.0)
-        else:
-            raw_sock.close()
-        rtt = round((time.perf_counter() - t0) * 1000, 1)
-        print(f"OK\t{name}\t{code}\t{ip}\t{port}\t{rtt}")
-    except Exception as e:
-        print(f"FAIL\t{name}\t{code}\t{ip}\t{port}\t{e}")
-PYEOF
-        )
-        if [[ -n "$bridge_probe_res" ]]; then
-            while IFS=$'\t' read -r p_stat p_name p_code p_ip p_port p_val; do
-                if [[ "$p_stat" == "OK" ]]; then
-                    echo -e "  ${GREEN}✔${NC} Мост '$p_name' ($p_code: $p_ip:$p_port) доступен (TLS RTT: ${p_val}ms)"
-                else
-                    echo -e "  ${RED}✗${NC} Мост '$p_name' ($p_code: $p_ip:$p_port) НЕ ОТВЕЧАЕТ (${p_val:-timeout})!"
-                    failed=$((failed + 1))
-                fi
-            done <<< "$bridge_probe_res"
-        else
-            echo -e "  ${YELLOW}i${NC} Связи (мосты / транзитные узлы) для роли $role не настроены"
-        fi
-        if [[ "$role" == "ru_hub" ]] && [[ -f "${XRAY_API_CONFIG_ENV:-/etc/xray-api/config.env}" ]]; then
-            local _bh_warn
-            _bh_warn=$(python3 - "${XRAY_API_CONFIG_ENV:-/etc/xray-api/config.env}" <<'PYEOF' 2>/dev/null || true
-import json, urllib.request
-env_p = __import__("sys").argv[1]
-key = ""
-with open(env_p, "r", encoding="utf-8", errors="replace") as f:
-    for line in f:
-        if line.startswith("XRAY_API_KEY="):
-            key = line.split("=", 1)[1].strip()
-            break
-if key:
-    req = urllib.request.Request("http://127.0.0.1:5001/v1/health", headers={"X-API-Key": key})
-    with urllib.request.urlopen(req, timeout=3.0) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    for ip, info in (data.get("bridge_health") or {}).items():
-        if isinstance(info, dict) and info.get("ok") is False:
-            print(f"{ip}\t{info.get('error') or 'failed'}\t{info.get('bytes_read', 0)}")
-PYEOF
-            )
-            if [[ -n "$_bh_warn" ]]; then
-                while IFS=$'\t' read -r _bip _berr _bbytes; do
-                    echo -e "  ${YELLOW}!${NC} Bridge payload-probe ${_bip}: ${_berr} (bytes_read=${_bbytes})"
-                    warnings=$((warnings + 1))
-                done <<< "$_bh_warn"
-            fi
-        fi
-    fi
-
     if [[ "$role" == "exit_node" || "$role" == "ru_hub" || "$(get_state_val "abuse_protection" "disabled")" == "enabled" ]]; then
         log "10. Проверка правил сетевой защиты Anti-Abuse..."
         if check_antiabuse_rules; then
             echo -e "  ${GREEN}✔${NC} Сетевая защита Anti-Abuse активна (SMTP:25 + BitTorrent L7 TCP/UDP/DHT)"
         else
-            echo -e "  ${YELLOW}!${NC} Сетевая защита Anti-Abuse неполная или отсутствует в iptables"
-            warn "ВНИМАНИЕ: Сетевая защита Anti-Abuse не активна! Запуск автоматического восстановления (Auto-Heal)..."
-            if apply_antiabuse_protection && check_antiabuse_rules; then
-                echo -e "  ${GREEN}✔${NC} Правила сетевой защиты Anti-Abuse успешно восстановлены и активны."
-            else
-                echo -e "  ${RED}✗${NC} ОШИБКА: Не удалось восстановить правила Anti-Abuse (проверьте модуль ядра xt_string)!"
-                failed=$((failed + 1))
-            fi
+            echo -e "  ${YELLOW}!${NC} Сетевая защита Anti-Abuse неполная или отсутствует в iptables (выполните: just1knode --apply-antiabuse)"
+            warnings=$((warnings + 1))
         fi
     fi
 
@@ -1461,9 +1447,9 @@ reset_node() {
     rm -f "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-geodata.service" \
           "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-geodata.timer" 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
-    remove_traffic_limit_timer
+    cleanup_legacy_traffic_limit
     remove_antiabuse_protection 2>/dev/null || true
-    rm -f /etc/nginx/sites-enabled/just1k-origin.conf /etc/nginx/sites-available/just1k-origin.conf /etc/nginx/sites-enabled/just1k-ru-hub.conf /etc/nginx/sites-available/just1k-ru-hub.conf /etc/nginx/sites-enabled/just1k-vless-api.conf /etc/nginx/sites-available/just1k-vless-api.conf /etc/nginx/sites-enabled/just1k-fallback80.conf /etc/nginx/sites-available/just1k-fallback80.conf /etc/nginx/conf.d/just1k-origin.conf /etc/nginx/conf.d/just1k-bootstrap.conf /etc/nginx/conf.d/just1k-xhttp-upstreams.conf /etc/nginx/conf.d/xhttp-map.conf /etc/nginx/just1k-stream443.conf /etc/nginx/conf.d/just1k-stream443.conf /etc/nginx/streams-enabled/just1k-stream443.conf /etc/modules-load.d/just1knode.conf /etc/letsencrypt/renewal-hooks/deploy/20-just1knode-restart-xray.sh /etc/letsencrypt/renewal-hooks/deploy/restart-xray.sh /etc/letsencrypt/renewal-hooks/deploy/restart-xray-nginx.sh /etc/letsencrypt/renewal-hooks/pre/05-just1knode-nginx.sh /etc/letsencrypt/renewal-hooks/post/05-just1knode-nginx.sh /run/just1knode* 2>/dev/null || true
+    rm -f /etc/nginx/sites-enabled/just1k-origin.conf /etc/nginx/sites-available/just1k-origin.conf /etc/nginx/sites-enabled/just1k-ru-hub.conf /etc/nginx/sites-available/just1k-ru-hub.conf /etc/nginx/sites-enabled/just1k-vless-api.conf /etc/nginx/sites-available/just1k-vless-api.conf /etc/nginx/sites-enabled/just1k-fallback80.conf /etc/nginx/sites-available/just1k-fallback80.conf /etc/nginx/conf.d/just1k-origin.conf /etc/nginx/conf.d/just1k-bootstrap.conf /etc/nginx/conf.d/just1k-xhttp-upstreams.conf /etc/nginx/conf.d/xhttp-map.conf /etc/nginx/just1k-stream443.conf /etc/nginx/conf.d/just1k-stream443.conf /etc/nginx/streams-enabled/just1k-stream443.conf /etc/modules-load.d/just1knode.conf /etc/letsencrypt/renewal-hooks/deploy/20-just1knode-restart-xray.sh /etc/letsencrypt/renewal-hooks/deploy/restart-xray.sh /etc/letsencrypt/renewal-hooks/deploy/restart-xray-nginx.sh /etc/letsencrypt/renewal-hooks/pre/05-just1knode-http80.sh /etc/letsencrypt/renewal-hooks/post/05-just1knode-http80.sh /etc/letsencrypt/renewal-hooks/pre/05-just1knode-nginx.sh /etc/letsencrypt/renewal-hooks/post/05-just1knode-nginx.sh /run/just1knode* 2>/dev/null || true
     if [[ -f /etc/nginx/nginx.conf ]]; then
         sed -i '/# JUST1KNODE STREAM443 START/,/# JUST1KNODE STREAM443 END/d' /etc/nginx/nginx.conf 2>/dev/null || true
     fi
@@ -1550,12 +1536,11 @@ uninstall_node() {
     echo -e "  8. ${BOLD}Веб-сервер Nginx:${NC} виртуальный хост just1k-origin.conf, conf.d/xhttp-map.conf, just1k-stream443.conf"
     echo -e "     (атомарное восстановление default сайта, если создавалась резервная копия default.user.bak)"
     echo -e "  9. ${BOLD}Let's Encrypt renewal hook:${NC} deploy-скрипт перезапуска служб"
-    echo -e "  10. ${BOLD}Камуфляжный сайт:${NC} /var/www/html/index.html (если создан just1knode)"
-    echo -e "  11. ${BOLD}Конфигурация ядра:${NC} ${JUST1KNODE_SYSCTL_IPV6_CONF:-/etc/sysctl.d/99-disable-ipv6.conf} (восстановление IPv6 в runtime)"
-    echo -e "  12. ${BOLD}Фаервол UFW:${NC} удаление открытых портов (8444, Relay tunnel)"
-    echo -e "  13. ${BOLD}Каталог состояния и бэкапов:${NC} ${STATE_DIR:-/etc/just1knode} (бэкапы в ${BACKUP_DIR:-/var/backups/just1knode} сохраняются без --purge-backups)"
-    echo -e "  14. ${BOLD}Глобальная команда:${NC} /usr/local/bin/just1knode"
-    echo -e "  15. ${BOLD}Директория утилиты:${NC} ${INSTALL_DIR:-/opt/just1knode}"
+    echo -e "  10. ${BOLD}Конфигурация ядра:${NC} ${JUST1KNODE_SYSCTL_IPV6_CONF:-/etc/sysctl.d/99-disable-ipv6.conf} (восстановление IPv6 в runtime)"
+    echo -e "  11. ${BOLD}Фаервол UFW:${NC} удаление открытых портов (8444, Relay tunnel)"
+    echo -e "  12. ${BOLD}Каталог состояния и бэкапов:${NC} ${STATE_DIR:-/etc/just1knode} (бэкапы в ${BACKUP_DIR:-/var/backups/just1knode} сохраняются без --purge-backups)"
+    echo -e "  13. ${BOLD}Глобальная команда:${NC} /usr/local/bin/just1knode"
+    echo -e "  14. ${BOLD}Директория утилиты:${NC} ${INSTALL_DIR:-/opt/just1knode}"
     echo ""
     echo -e "${BOLD}${RED}⚠️  ВНИМАНИЕ: СЕРВЕР ПЕРЕСТАНЕТ ПРИНИМАТЬ VPN-ТРАФИК И ОБСЛУЖИВАТЬ КЛИЕНТОВ!${NC}"
     echo -e "${RED}════════════════════════════════════════════════════════════════════════════════${NC}"
@@ -1632,7 +1617,7 @@ uninstall_node() {
     done
 
     info "1/11. Остановка и отключение системных служб systemd..."
-    remove_traffic_limit_timer
+    cleanup_legacy_traffic_limit
     systemctl stop just1knode-apply.path just1knode-apply.service just1knode-geodata.timer just1knode-geodata.service xray xray-api 2>/dev/null || true
     systemctl disable just1knode-apply.path just1knode-apply.service just1knode-geodata.timer xray xray-api 2>/dev/null || true
     rm -f "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-geodata.service" \
@@ -1724,10 +1709,6 @@ uninstall_node() {
         info "Удаление сертификата certbot для домена $node_domain..."
         certbot delete --cert-name "$node_domain" --non-interactive >/dev/null 2>&1 || true
     fi
-    local www_index="${WWW_HTML_DIR:-/var/www/html}/index.html"
-    if [[ -f "$www_index" ]] && (grep -q "Cloud Ingress Network Node" "$www_index" 2>/dev/null || grep -q "Edge Gateway" "$www_index" 2>/dev/null); then
-        rm -f "$www_index" 2>/dev/null || true
-    fi
     local certbot_dir="${CERTBOT_DIR:-/var/www/certbot}"
     if [[ -d "$certbot_dir" ]] && [[ -z "$(ls -A "$certbot_dir" 2>/dev/null)" ]]; then
         rmdir "$certbot_dir" 2>/dev/null || true
@@ -1735,6 +1716,8 @@ uninstall_node() {
     rm -f "${LETSENCRYPT_DIR:-/etc/letsencrypt}/renewal-hooks/deploy/20-just1knode-restart-xray.sh" \
           "${LETSENCRYPT_DIR:-/etc/letsencrypt}/renewal-hooks/deploy/restart-xray.sh" \
           "${LETSENCRYPT_DIR:-/etc/letsencrypt}/renewal-hooks/deploy/restart-xray-nginx.sh" \
+          "${LETSENCRYPT_DIR:-/etc/letsencrypt}/renewal-hooks/pre/05-just1knode-http80.sh" \
+          "${LETSENCRYPT_DIR:-/etc/letsencrypt}/renewal-hooks/post/05-just1knode-http80.sh" \
           "${LETSENCRYPT_DIR:-/etc/letsencrypt}/renewal-hooks/pre/05-just1knode-nginx.sh" \
           "${LETSENCRYPT_DIR:-/etc/letsencrypt}/renewal-hooks/post/05-just1knode-nginx.sh" 2>/dev/null || true
     if [[ -d "${LETSENCRYPT_DIR:-/etc/letsencrypt}/renewal" ]]; then
@@ -2002,16 +1985,14 @@ main_menu() {
         echo -e "  Роль:   $(role_display_name "$status")"
         echo -e "  Бот:    $(get_bot_connection_label)"
         echo -e "  SSL:    $(get_ssl_header_summary)"
-        echo -e "  Трафик: $(get_traffic_limit_summary)"
         echo ""
 
         echo -e "  ${BOLD}[1]${NC} ⚙️  Управление ролью ($(role_display_name "$status"))"
         echo -e "  ${BOLD}[2]${NC} 🔑 Данные для подключения"
         echo -e "  ${BOLD}[3]${NC} 🤖 Изменить IP Telegram-бота (BOT_IP)"
-        echo -e "  ${BOLD}[4]${NC} ⏱️  Лимит трафика хостинга"
-        echo -e "  ${BOLD}[5]${NC} 🔄 Проверить обновления (Update & Auto-Heal)"
-        echo -e "  ${BOLD}[6]${NC} 🩺 Статус и диагностика (Doctor)"
-        echo -e "  ${BOLD}[7]${NC} 🗑️  Полное удаление без остатков (Uninstall)"
+        echo -e "  ${BOLD}[4]${NC} 🔄 Проверить обновления (Update & Auto-Heal)"
+        echo -e "  ${BOLD}[5]${NC} 🩺 Статус и диагностика (Doctor)"
+        echo -e "  ${BOLD}[6]${NC} 🗑️  Полное удаление без остатков (Uninstall)"
         echo -e "  ${BOLD}[R]${NC} ⚠️  Сбросить настройки узла (Reset)"
         echo -e "  ${BOLD}[0]${NC} ❌ Выход"
         echo ""
@@ -2036,20 +2017,22 @@ main_menu() {
                 read -rp "Нажмите Enter для продолжения..." || true
                 ;;
             4)
-                manage_traffic_limit_menu || true
-                read -rp "Нажмите Enter для продолжения..." || true
+                if update_node_detached "all"; then
+                    read -rp "Нажмите Enter для перезапуска меню..." || true
+                    local _self="${INSTALL_DIR:-/opt/just1knode}/just1knode.sh"
+                    [[ -x "$_self" ]] || _self="/usr/local/bin/just1knode"
+                    exec "$_self"
+                else
+                    read -rp "Нажмите Enter для продолжения..." || true
+                fi
                 ;;
             5)
-                update_node "all" "1" || true
-                read -rp "Нажмите Enter для продолжения..." || true
-                ;;
-            6)
                 show_status || true
                 echo ""
                 run_doctor || true
                 read -rp "Нажмите Enter для продолжения..." || true
                 ;;
-            7)
+            6)
                 uninstall_node || true
                 read -rp "Нажмите Enter для продолжения..." || true
                 ;;
@@ -2069,15 +2052,24 @@ main_menu() {
     done
 }
 
-heal_node_config() {
-    local role
-    role="$(get_state_val "role")"
-    if [[ "$role" == "ru_hub" || "$role" == "eu_hub" || "$role" == "exit_node" ]]; then
-        heal_v2_role_config
-    else
-        error "Узел не настроен. Запустите 'just1knode role select' для выбора роли."
-        return 1
-    fi
+show_cli_help() {
+    cat <<EOF
+just1knode $(node_version_label) — менеджер серверных узлов Just1kBot
+
+Использование:
+  just1knode                          Интерактивное меню управления (TUI)
+  just1knode base-install             Базовая установка стека и выбор роли
+  just1knode status                   Статус узла и служб (read-only)
+  just1knode doctor | test            Комплексная диагностика (read-only)
+  just1knode set-bot-ip <IPv4>        Обновить BOT_IP для доступа к API :8444
+  just1knode apply-pending            Применить отложенные связи из links.json
+  just1knode --apply-antiabuse        Применить iptables правила Anti-Abuse
+  just1knode update [all|core|geo]    Обновить утилиту/ядро/гео-базы (detached)
+  just1knode reset                    Сбросить конфигурацию узла
+  just1knode uninstall [опции]        Полное удаление узла без остатков
+  just1knode version | -v             Показать версию
+  just1knode help | -h                Показать эту справку
+EOF
 }
 
 # --- Точка входа CLI ---
@@ -2089,156 +2081,52 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0:-}" || -z "${BASH_SOURCE[0]:-}" ]]; then
             base-install|bootstrap-v2)
                 ensure_v2_base_stack_installed
                 ;;
-            role)
-                case "${2:-}" in
-                    select|choose|set) select_role_wizard ;;
-                    change|reset) change_role_guarded ;;
-                    *)
-                        case "$(get_state_val "role" "unconfigured")" in
-                            ru_hub) ru_hub_menu ;;
-                            eu_hub) eu_hub_menu ;;
-                            exit_node) exit_node_menu ;;
-                            *) select_role_wizard ;;
-                        esac
-                        ;;
-                esac
-                ;;
-            ru-hub|ru_hub) ru_hub_menu ;;
-            eu-hub|eu_hub) eu_hub_menu ;;
-            exit-node|exit_node) exit_node_menu ;;
-            vless-tls)
-                case "${2:-install}" in
-                    install|setup) vless_tls_install "${3:-}" ;;
-                    uninstall|remove|del) vless_tls_uninstall ;;
-                    *) error "Использование: just1knode vless-tls [install|uninstall]" ;;
-                esac
-                ;;
-            vless-xhttp)
-                case "${2:-install}" in
-                    install|setup) vless_xhttp_install "${3:-}" "${4:-}" ;;
-                    uninstall|remove|del) vless_xhttp_uninstall ;;
-                    *) error "Использование: just1knode vless-xhttp [install|uninstall]" ;;
-                esac
-                ;;
-            yandex-cdn)
-                case "${2:-install}" in
-                    install|setup) cdn_module_install "cdn_yandex" ;;
-                    uninstall|remove|del) cdn_module_uninstall "cdn_yandex" ;;
-                    *) error "Использование: just1knode yandex-cdn [install|uninstall]" ;;
-                esac
-                ;;
-            turboflare)
-                case "${2:-install}" in
-                    install|setup) cdn_module_install "cdn_turboflare" ;;
-                    uninstall|remove|del) cdn_module_uninstall "cdn_turboflare" ;;
-                    *) error "Использование: just1knode turboflare [install|uninstall]" ;;
-                esac
-                ;;
-            module)
-                _m_id="${2:-}"
-                _m_act="${3:-install}"
-                if [[ -z "$_m_id" ]]; then
-                    error "Использование: just1knode module <id> [install|uninstall]"
-                    exit 1
-                fi
-                if [[ "$_m_id" == cdn_* ]]; then
-                    case "$_m_act" in
-                        install|setup) cdn_module_install "$_m_id" ;;
-                        uninstall|remove|del) cdn_module_uninstall "$_m_id" ;;
-                        *) error "Использование: just1knode module $_m_id [install|uninstall]" ;;
-                    esac
-                else
-                    case "$_m_act" in
-                        install|setup)
-                            if declare -F "${_m_id}_install" >/dev/null 2>&1; then
-                                "${_m_id}_install"
-                            else
-                                error "Модуль '$_m_id' не поддерживает установку."
-                                exit 1
-                            fi
-                            ;;
-                        uninstall|remove|del)
-                            if declare -F "${_m_id}_uninstall" >/dev/null 2>&1; then
-                                "${_m_id}_uninstall"
-                            else
-                                error "Модуль '$_m_id' не поддерживает удаление."
-                                exit 1
-                            fi
-                            ;;
-                        *) error "Использование: just1knode module $_m_id [install|uninstall]" ;;
-                    esac
-                fi
-                unset _m_id _m_act
-                ;;
-            creds|credentials)
-                show_v2_connection_card
-                ;;
             apply-pending|apply-links)
                 check_root
                 apply_pending_node_updates
                 ;;
-            backup)
-                backup_node "${2:-}"
+            status)
+                show_status
                 ;;
-            restore)
-                restore_node "${2:-}"
+            doctor|test)
+                run_doctor || exit 1
                 ;;
-            limit|traffic)
-                case "${2:-}" in
-                    set|reset-day|day|disable|off|check|"") check_root; init_state_dir ;;
-                esac
-                case "${2:-}" in
-                    set) set_traffic_limit "${3:-}" "${4:-}" ;;
-                    reset-day|day) set_traffic_reset_day "${3:-1}" ;;
-                    disable|off) disable_traffic_limit ;;
-                    check) check_traffic_limit ;;
-                    status|show) show_traffic_limit_status ;;
-                    "") manage_traffic_limit_menu ;;
-                    *) error "Использование: just1knode limit [set <GB> [day] | off | status]" ;;
-                esac
-                ;;
-            status) show_status ;;
-            doctor|test) run_doctor || exit 1 ;;
-            heal) heal_node_config ;;
             set-bot-ip|bot-ip)
                 set_bot_ip "${2:-}"
                 ;;
-            --apply-antiabuse|anti-abuse|antiabuse|apply-abuse-protection)
+            --apply-antiabuse)
                 check_root
                 apply_antiabuse_protection
-                ;;
-            remove-anti-abuse|remove-antiabuse|disable-anti-abuse)
-                check_root
-                remove_antiabuse_protection
                 ;;
             update-post)
                 check_root
                 shift
-                update_node_post "${1:-all}" "${2:-0}"
+                update_node_post "${1:-all}"
                 ;;
             update)
                 case "${2:-}" in
-                    core|xray) shift 2; update_xray_core "$@" ;;
-                    geo|geodata)
-                        shift 2
-                        check_root
-                        init_state_dir
-                        acquire_just1knode_lock
-                        trap release_just1knode_lock EXIT
-                        update_xray_geodata "$@"
-                        release_just1knode_lock
-                        trap - EXIT
-                        ;;
-                    config|heal) heal_node_config ;;
-                    *) update_node_detached "${2:-all}" ;;
+                    core|xray) shift 2; update_node_detached "core" "$@" ;;
+                    geo|geodata) shift 2; update_node_detached "geo" "$@" ;;
+                    ""|all) update_node_detached "all" ;;
+                    *) error "Использование: just1knode update [all|core|geo]" ;;
                 esac
                 ;;
-            reset) reset_node ;;
+            reset)
+                reset_node
+                ;;
             uninstall|remove|purge)
                 shift
                 uninstall_node "$@"
                 ;;
-            *) error "Неизвестная команда: $1. Запустите 'just1knode' без аргументов для входа в меню." ;;
+            version|--version|-v)
+                echo "just1knode $(node_version_label)"
+                ;;
+            help|-h|--help)
+                show_cli_help
+                ;;
+            *)
+                error "Неизвестная команда: $1. Выполните 'just1knode help' или запустите 'just1knode' без аргументов."
+                ;;
         esac
     fi
 fi

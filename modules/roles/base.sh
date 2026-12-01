@@ -316,9 +316,7 @@ apply_v2_hub_configuration() {
     fi
     deploy_xray_systemd_service
 
-    if is_traffic_limit_exceeded; then
-        warn "Лимит трафика исчерпан — запуск Xray пропущен (конфигурация обновлена)."
-    elif [[ -n "$applied_hash" && -n "$xray_cfg_hash_after" && "$applied_hash" == "$xray_cfg_hash_after" ]] && systemctl is-active --quiet xray; then
+    if [[ -n "$applied_hash" && -n "$xray_cfg_hash_after" && "$applied_hash" == "$xray_cfg_hash_after" ]] && systemctl is-active --quiet xray; then
         ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
         ping_xray_api_health
     else
@@ -502,7 +500,6 @@ change_role_guarded() {
     fi
 
     set_state_val "role" "unconfigured"
-    set_state_json_val "allowed_ru_ips" "[]"
     save_links_json "{}"
     rm -f "${NGINX_CONF_DIR:-/etc/nginx}/sites-enabled/just1k-ru-hub.conf" \
           "${NGINX_CONF_DIR:-/etc/nginx}/sites-available/just1k-ru-hub.conf" \
@@ -519,9 +516,7 @@ change_role_guarded() {
     ensure_xray_stub_config
     if command -v systemctl >/dev/null 2>&1; then
         systemctl reload nginx 2>/dev/null || true
-        if ! is_traffic_limit_exceeded; then
-            systemctl restart xray 2>/dev/null || true
-        fi
+        systemctl restart xray 2>/dev/null || true
         systemctl try-restart xray-api 2>/dev/null || true
     fi
     heal_node_firewall_and_stealth
@@ -536,8 +531,10 @@ select_role_wizard() {
 
     local new_role="${JUST1KNODE_ROLE:-}"
     local input_dom="${JUST1KNODE_DOMAIN:-}"
+    local non_interactive=0
 
     if [[ -n "$new_role" && -n "$input_dom" ]]; then
+        non_interactive=1
         case "$new_role" in
             ru_hub|eu_hub|exit_node) ;;
             *) warn "Недопустимая роль в JUST1KNODE_ROLE: '$new_role'. Допустимы: ru_hub, eu_hub, exit_node."; return 1 ;;
@@ -589,11 +586,13 @@ select_role_wizard() {
     echo -e "  Домен: ${CYAN}${input_dom}${NC}"
     echo -e "  SSL:   ${DIM:-}Let's Encrypt (автоматический выпуск сертификата для домена)${NC}"
     echo ""
-    local confirm=""
-    read -rp "Подтвердите (y/n): " confirm || true
-    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        info "Настройка роли отменена."
-        return 1
+    if [[ $non_interactive -eq 0 ]]; then
+        local confirm=""
+        read -rp "Подтвердите (y/n): " confirm || true
+        if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+            info "Настройка роли отменена."
+            return 1
+        fi
     fi
 
     if ! ensure_domain_ssl_auto "$input_dom"; then

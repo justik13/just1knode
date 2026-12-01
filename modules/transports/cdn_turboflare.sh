@@ -29,7 +29,6 @@ cdn_turboflare_spec() {
   "uplinkDataKey": "",
   "xPaddingPlacement": "header",
   "real_ip_header": "X-Real-IP",
-  "options_rewrite": false,
   "primary_cdn_default": false,
   "cidrs": [
     "151.236.64.0/18", "62.152.61.0/24", "185.31.112.0/22", "185.141.225.0/24",

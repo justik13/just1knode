@@ -140,21 +140,6 @@ class DurableIdempotencyStore:
         except Exception:
             return 0
 
-    def evict_by_client_id(self, client_id: str) -> None:
-        try:
-            norm_target = str(uuid_lib.UUID(client_id.strip())).lower()
-        except Exception:
-            norm_target = client_id.strip().lower()
-
-        try:
-            with self._get_conn() as conn:
-                conn.execute(
-                    "DELETE FROM idempotent_ops WHERE client_id = ?",
-                    (norm_target,),
-                )
-        except Exception as e:
-            logger.warning("Failed to evict idempotent ops for client %s: %s", client_id, e)
-
     def pop(self, key: str, default: Any = None) -> Any:
         try:
             with self._get_conn() as conn:

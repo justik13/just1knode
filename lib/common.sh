@@ -235,14 +235,28 @@ configure_safe_ufw() {
         ufw allow "$p" >/dev/null 2>&1 || true
     done
 
-    # Автодетекция веб-портов 80 и 443 (защита Caddy бота и вебхуков эквайринга при ко-локации)
+    # Автодетекция веб-портов 80 и 443: открываем только при ко-локации just1kbot_caddy
+    # (или на ru_hub), чтобы случайные Docker-контейнеры на eu_hub/exit_node не открывали 443 глобально
+    local cur_role=""
+    if declare -F get_state_val >/dev/null 2>&1; then
+        cur_role="$(get_state_val "role" "unconfigured" 2>/dev/null || echo "unconfigured")"
+    fi
+    local has_caddy=0
+    if command -v docker >/dev/null 2>&1 && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "just1kbot_caddy"; then
+        has_caddy=1
+    fi
     local has_port80=0
     local has_port443=0
-    if [[ -n "$(detect_host_port80_container 2>/dev/null || true)" ]] || (command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "just1kbot_caddy"); then
+    if [[ $has_caddy -eq 1 ]]; then
         has_port80=1
-    fi
-    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Ports}} {{.Names}}' 2>/dev/null | grep -qE '(:443->|just1kbot_caddy)'; then
         has_port443=1
+    elif [[ "$cur_role" == "ru_hub" ]]; then
+        if [[ -n "$(detect_host_port80_container 2>/dev/null || true)" ]]; then
+            has_port80=1
+        fi
+        if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Ports}}' 2>/dev/null | grep -qE ':443->'; then
+            has_port443=1
+        fi
     fi
 
     if [[ $has_port80 -eq 1 ]]; then
@@ -678,7 +692,7 @@ heal_node_firewall_and_stealth() {
         done < <(python3 -c '
 import json, sys
 
-state_path, links_path, mode = sys.argv[1:4]
+links_path, mode = sys.argv[1:3]
 def load_d(p):
     try:
         with open(p, "r", encoding="utf-8") as f:
@@ -687,7 +701,6 @@ def load_d(p):
     except Exception:
         return {}
 
-st = load_d(state_path)
 lk = load_d(links_path)
 seen = []
 
@@ -697,15 +710,14 @@ def add_ip(v):
         seen.append(s)
 
 keys = ("allowed_ru_ips",) if mode == "eu_hub" else ("allowed_hub_ips", "allowed_ru_ips", "eu_hub_ips")
-for src in (lk, st):
-    for k in keys:
-        vals = src.get(k)
-        if isinstance(vals, list):
-            for x in vals:
-                if isinstance(x, dict):
-                    add_ip(x.get("ip"))
-                else:
-                    add_ip(x)
+for k in keys:
+    vals = lk.get(k)
+    if isinstance(vals, list):
+        for x in vals:
+            if isinstance(x, dict):
+                add_ip(x.get("ip"))
+            else:
+                add_ip(x)
 
 if mode == "eu_hub":
     for arr_k in ("incoming_ru_hubs", "incoming_hubs"):
@@ -720,7 +732,7 @@ else:
 
 for ip in seen:
     print(ip)
-' "$state_file" "$links_file" "$mode" 2>/dev/null || true)
+' "$links_file" "$mode" 2>/dev/null || true)
 
         # Отзыв устаревших правил UFW этого типа, которых больше нет в белом списке
         local stale_nums=()
@@ -760,6 +772,57 @@ for ip in seen:
                 fi
             fi
         done
+
+        if [[ -f "$state_file" ]]; then
+            local missing_legacy_ips=""
+            missing_legacy_ips="$(python3 -c '
+import json, sys
+
+links_path, state_path, mode = sys.argv[1:4]
+def load_d(p):
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def extract_ips(d, keys, arr_keys=()):
+    res = set()
+    for k in keys:
+        vals = d.get(k)
+        if isinstance(vals, list):
+            for x in vals:
+                v = x.get("ip") if isinstance(x, dict) else x
+                s = str(v or "").strip()
+                if s and s != "-":
+                    res.add(s)
+    for ak in arr_keys:
+        vals = d.get(ak)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, dict):
+                    s = str(item.get("ip") or "").strip()
+                    if s and s != "-":
+                        res.add(s)
+    return res
+
+lk = load_d(links_path)
+st = load_d(state_path)
+if mode == "eu_hub":
+    lk_ips = extract_ips(lk, ("allowed_ru_ips",), ("incoming_ru_hubs", "incoming_hubs"))
+    st_ips = extract_ips(st, ("allowed_ru_ips",))
+else:
+    lk_ips = extract_ips(lk, ("allowed_hub_ips", "allowed_ru_ips", "eu_hub_ips"), ("incoming_hubs", "incoming_eu_hubs"))
+    st_ips = extract_ips(st, ("allowed_hub_ips", "allowed_ru_ips"))
+missing = sorted(st_ips - lk_ips)
+if missing:
+    print(", ".join(missing))
+' "$links_file" "$state_file" "$mode" 2>/dev/null || true)"
+            if [[ -n "$missing_legacy_ips" ]]; then
+                warn "Фаервол UFW (${mode}): в state.json найдены legacy IP (${missing_legacy_ips}), отсутствующие в links.json. UFW опирается на links.json (SSOT бота) — проверьте связи в админке бота."
+            fi
+        fi
     }
 
     if [[ "$role" == "ru_hub" ]]; then
@@ -1121,9 +1184,33 @@ remove_antiabuse_protection() {
     log "✔ Правила сетевой защиты Anti-Abuse успешно очищены."
 }
 
-is_traffic_limit_exceeded() {
+# Удаление остатков снятого функционала «лимит трафика хостинга» (юниты, конфиги, флаг).
+# Вызывается при update-post / reset / uninstall; идемпотентна, ошибки игнорируются.
+cleanup_legacy_traffic_limit() {
+    local systemd_dir="${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}"
     local state_dir="${STATE_DIR:-/etc/just1knode}"
-    [[ -f "${state_dir}/traffic_limit_exceeded" ]]
+    local had_units=0
+    local unit
+    for unit in just1knode-traffic-limit.timer just1knode-traffic-limit.service just1knode-traffic.timer just1knode-traffic.service; do
+        if [[ -e "${systemd_dir}/${unit}" ]]; then
+            had_units=1
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl stop "$unit" 2>/dev/null || true
+            systemctl disable "$unit" 2>/dev/null || true
+        fi
+        rm -f "${systemd_dir}/${unit}" 2>/dev/null || true
+    done
+    if [[ -e "${systemd_dir}/xray.service.d/traffic-cutoff.conf" ]]; then
+        rm -f "${systemd_dir}/xray.service.d/traffic-cutoff.conf" 2>/dev/null || true
+        rmdir "${systemd_dir}/xray.service.d" 2>/dev/null || true
+        had_units=1
+    fi
+    rm -f "${state_dir}"/traffic_limit*.json "${state_dir}/traffic_limit_exceeded" 2>/dev/null || true
+    if [[ $had_units -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl reset-failed just1knode-traffic-limit.service just1knode-traffic-limit.timer just1knode-traffic.service just1knode-traffic.timer 2>/dev/null || true
+    fi
 }
 
 normalize_domain() {

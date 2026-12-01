@@ -131,12 +131,6 @@ update_xray_core() {
                 install -m 644 "${tmp_extract}/${dat_f}" "${xray_asset_dir}/${dat_f}" 2>/dev/null || true
             fi
         done
-        if is_traffic_limit_exceeded; then
-            warn "Лимит трафика исчерпан — бинарник Xray обновлён без запуска службы."
-            log "Обновление бинарника завершено! Версия: $($XRAY_BIN version | head -n 1)"
-            rm -rf "$tmp_dir"
-            return 0
-        fi
         set +e
         systemctl restart xray
         local restart_rc=$?
@@ -274,7 +268,7 @@ update_xray_geodata() {
         return 1
     fi
 
-    if ! is_traffic_limit_exceeded && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray 2>/dev/null; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray 2>/dev/null; then
         if ! systemctl restart xray 2>/dev/null || ! systemctl is-active --quiet xray 2>/dev/null; then
             for dest_name in geoip.dat geosite.dat; do
                 [[ -f "${bak_dir}/${dest_name}" ]] && install -m 644 "${bak_dir}/${dest_name}" "${asset_dir}/${dest_name}" 2>/dev/null || true
@@ -359,8 +353,9 @@ EOF
 # Внутри юнита (INVOCATION_ID задан systemd) и без systemd-run — обычный запуск.
 update_node_detached() {
     local target="${1:-all}"
+    shift 2>/dev/null || true
     if [[ -n "${INVOCATION_ID:-}" ]] || [[ ! -d /run/systemd/system ]] || ! command -v systemd-run >/dev/null 2>&1; then
-        update_node "$target"
+        update_node "$target" "$@"
         return
     fi
     check_root
@@ -376,6 +371,7 @@ update_node_detached() {
     fi
 
     touch "$log_file" && chmod 600 "$log_file"
+    : > "$log_file"
     info "Обновление запущено как служба ${unit} (переживёт обрыв SSH). Лог: ${log_file}"
 
     # systemd-юнит не наследует окружение: пробрасываем переопределения путей, веток, версий и прокси
@@ -383,7 +379,7 @@ update_node_detached() {
     local env_name
     while IFS= read -r env_name; do
         env_args+=(-E "$env_name")
-    done < <(compgen -e | grep -E '^(JUST1KNODE_|JUST1KBOT_|XRAY_|INSTALL_DIR$|STATE_DIR$|STATE_FILE$|CLIENTS_FILE$|LINKS_FILE$|BACKUP_DIR$|BACKUP_RETENTION_COUNT$|LETSENCRYPT_DIR$|NGINX_CONF_DIR$|SYSTEMD_SYSTEM_DIR$|HTTP_PROXY$|HTTPS_PROXY$|http_proxy$|https_proxy$|NO_PROXY$|no_proxy$)' || true)
+    done < <(compgen -e | grep -E '^(JUST1KNODE_|JUST1KBOT_|XRAY_|FORCE$|INSTALL_DIR$|STATE_DIR$|STATE_FILE$|CLIENTS_FILE$|LINKS_FILE$|BACKUP_DIR$|BACKUP_RETENTION_COUNT$|LETSENCRYPT_DIR$|NGINX_CONF_DIR$|SYSTEMD_SYSTEM_DIR$|HTTP_PROXY$|HTTPS_PROXY$|http_proxy$|https_proxy$|NO_PROXY$|no_proxy$)' | grep -vx 'JUST1KNODE_INTERACTIVE' || true)
 
     tail -n 0 -F "$log_file" 2>/dev/null &
     local tail_pid=$!
@@ -392,8 +388,8 @@ update_node_detached() {
     local rc=0
     # shellcheck disable=SC2016
     systemd-run --quiet --wait --collect --unit="$unit" "${env_args[@]}" \
-        -p StandardOutput="append:${log_file}" -p StandardError=inherit \
-        /bin/bash -c ': > "$1" && exec "$2" update "$3"' _ "$log_file" "$bin_path" "$target" || rc=$?
+        -p StandardOutput="append:${log_file}" -p StandardError="append:${log_file}" \
+        -- /bin/bash -c 'bin="$1" && shift && exec "$bin" update "$@"' _ "$bin_path" "$target" "$@" || rc=$?
     sleep 1
     kill "$tail_pid" 2>/dev/null || true
     wait "$tail_pid" 2>/dev/null || true
@@ -402,21 +398,38 @@ update_node_detached() {
 }
 
 update_node() {
+    local target="${1:-all}"
+    shift 2>/dev/null || true
+
+    if [[ "$target" == "core" || "$target" == "xray" ]]; then
+        check_root
+        init_state_dir
+        acquire_just1knode_lock
+        trap release_just1knode_lock RETURN EXIT
+        update_xray_core "$@"
+        local core_rc=$?
+        release_just1knode_lock
+        trap - RETURN EXIT
+        return "$core_rc"
+    fi
+
+    if [[ "$target" == "geo" || "$target" == "geodata" ]]; then
+        check_root
+        init_state_dir
+        acquire_just1knode_lock
+        trap release_just1knode_lock RETURN EXIT
+        update_xray_geodata "$@"
+        local geo_rc=$?
+        release_just1knode_lock
+        trap - RETURN EXIT
+        return "$geo_rc"
+    fi
+
     title "КОМПЛЕКСНОЕ ОБНОВЛЕНИЕ УТИЛИТЫ И КОНФИГУРАЦИИ УЗЛА"
     check_root
     init_state_dir
     acquire_just1knode_lock
     trap release_just1knode_lock RETURN EXIT
-
-    local target="${1:-all}"
-    local is_menu="${2:-0}"
-
-    if [[ "$target" == "core" ]]; then
-        update_xray_core
-        release_just1knode_lock
-        trap - RETURN EXIT
-        return
-    fi
 
     info "1/4. Загрузка исходных модулей из репозитория GitHub..."
     local repo_url="${JUST1KNODE_REPO_URL:-${JUST1KBOT_REPO_URL:-https://github.com/justik13/just1knode}}"
@@ -751,7 +764,7 @@ update_node() {
     if [[ -x "$bin_path" ]]; then
         release_just1knode_lock 2>/dev/null || true
         trap - RETURN EXIT
-        exec "$bin_path" update-post "$target" "${is_menu:-0}"
+        exec "$bin_path" update-post "$target"
     fi
 
     # Защитный fallback (если exec недоступен): повторная загрузка модулей с диска
@@ -770,12 +783,11 @@ update_node() {
         fi
     fi
 
-    update_node_post "$target" "${is_menu:-0}"
+    update_node_post "$target"
 }
 
 update_node_post() {
     local target="${1:-all}"
-    local is_menu="${2:-0}"
 
     check_root
     acquire_just1knode_lock
@@ -786,9 +798,8 @@ update_node_post() {
         load_all_transport_modules || true
     fi
     heal_node_firewall_and_stealth
-    if declare -f reconcile_traffic_limit_on_update >/dev/null 2>&1; then
-        reconcile_traffic_limit_on_update
-    fi
+    # Удаляем остатки снятого функционала лимита трафика (таймер/юниты/флаги) на обновляемых узлах
+    cleanup_legacy_traffic_limit
 
     local role
     role="$(get_state_val "role" "unconfigured")"
@@ -832,13 +843,5 @@ update_node_post() {
 
     release_just1knode_lock
     trap - RETURN EXIT
-
-    local node_dir="${INSTALL_DIR:-/opt/just1knode}"
-    local bin_path="${node_dir}/just1knode.sh"
-    [[ -x "$bin_path" ]] || bin_path="/usr/local/bin/just1knode"
-    if [[ "$is_menu" == "1" && -x "$bin_path" && -t 0 ]]; then
-        read -rp "Нажмите Enter для возврата в меню..."
-        exec "$bin_path"
-    fi
 }
 
