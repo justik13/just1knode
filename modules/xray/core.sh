@@ -131,12 +131,6 @@ update_xray_core() {
                 install -m 644 "${tmp_extract}/${dat_f}" "${xray_asset_dir}/${dat_f}" 2>/dev/null || true
             fi
         done
-        if is_traffic_limit_exceeded; then
-            warn "Лимит трафика исчерпан — бинарник Xray обновлён без запуска службы."
-            log "Обновление бинарника завершено! Версия: $($XRAY_BIN version | head -n 1)"
-            rm -rf "$tmp_dir"
-            return 0
-        fi
         set +e
         systemctl restart xray
         local restart_rc=$?
@@ -274,7 +268,7 @@ update_xray_geodata() {
         return 1
     fi
 
-    if ! is_traffic_limit_exceeded && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray 2>/dev/null; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray 2>/dev/null; then
         if ! systemctl restart xray 2>/dev/null || ! systemctl is-active --quiet xray 2>/dev/null; then
             for dest_name in geoip.dat geosite.dat; do
                 [[ -f "${bak_dir}/${dest_name}" ]] && install -m 644 "${bak_dir}/${dest_name}" "${asset_dir}/${dest_name}" 2>/dev/null || true
@@ -359,8 +353,9 @@ EOF
 # Внутри юнита (INVOCATION_ID задан systemd) и без systemd-run — обычный запуск.
 update_node_detached() {
     local target="${1:-all}"
+    shift 2>/dev/null || true
     if [[ -n "${INVOCATION_ID:-}" ]] || [[ ! -d /run/systemd/system ]] || ! command -v systemd-run >/dev/null 2>&1; then
-        update_node "$target"
+        update_node "$target" "$@"
         return
     fi
     check_root
@@ -392,8 +387,8 @@ update_node_detached() {
     local rc=0
     # shellcheck disable=SC2016
     systemd-run --quiet --wait --collect --unit="$unit" "${env_args[@]}" \
-        -p StandardOutput="append:${log_file}" -p StandardError=inherit \
-        /bin/bash -c ': > "$1" && exec "$2" update "$3"' _ "$log_file" "$bin_path" "$target" || rc=$?
+        -p StandardOutput="append:${log_file}" -p StandardError="append:${log_file}" \
+        /bin/bash -c ': > "$1" && bin="$2" && shift 2 && exec "$bin" update "$@"' _ "$log_file" "$bin_path" "$target" "$@" || rc=$?
     sleep 1
     kill "$tail_pid" 2>/dev/null || true
     wait "$tail_pid" 2>/dev/null || true
@@ -402,21 +397,40 @@ update_node_detached() {
 }
 
 update_node() {
+    local target="${1:-all}"
+    shift 2>/dev/null || true
+
+    if [[ "$target" == "core" || "$target" == "xray" ]]; then
+        check_root
+        init_state_dir
+        acquire_just1knode_lock
+        trap release_just1knode_lock RETURN EXIT
+        update_xray_core "$@"
+        local core_rc=$?
+        release_just1knode_lock
+        trap - RETURN EXIT
+        return "$core_rc"
+    fi
+
+    if [[ "$target" == "geo" || "$target" == "geodata" ]]; then
+        check_root
+        init_state_dir
+        acquire_just1knode_lock
+        trap release_just1knode_lock RETURN EXIT
+        update_xray_geodata "$@"
+        local geo_rc=$?
+        release_just1knode_lock
+        trap - RETURN EXIT
+        return "$geo_rc"
+    fi
+
     title "КОМПЛЕКСНОЕ ОБНОВЛЕНИЕ УТИЛИТЫ И КОНФИГУРАЦИИ УЗЛА"
     check_root
     init_state_dir
     acquire_just1knode_lock
     trap release_just1knode_lock RETURN EXIT
 
-    local target="${1:-all}"
-    local is_menu="${2:-0}"
-
-    if [[ "$target" == "core" ]]; then
-        update_xray_core
-        release_just1knode_lock
-        trap - RETURN EXIT
-        return
-    fi
+    local is_menu="${1:-0}"
 
     info "1/4. Загрузка исходных модулей из репозитория GitHub..."
     local repo_url="${JUST1KNODE_REPO_URL:-${JUST1KBOT_REPO_URL:-https://github.com/justik13/just1knode}}"
@@ -786,9 +800,8 @@ update_node_post() {
         load_all_transport_modules || true
     fi
     heal_node_firewall_and_stealth
-    if declare -f reconcile_traffic_limit_on_update >/dev/null 2>&1; then
-        reconcile_traffic_limit_on_update
-    fi
+    # Удаляем остатки снятого функционала лимита трафика (таймер/юниты/флаги) на обновляемых узлах
+    cleanup_legacy_traffic_limit
 
     local role
     role="$(get_state_val "role" "unconfigured")"

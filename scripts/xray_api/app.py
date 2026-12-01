@@ -328,24 +328,6 @@ def _load_ssl_cert_info(domain: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def _load_traffic_limit_summary() -> Optional[Dict[str, Any]]:
-    tl_cfg = STATE_FILE_PATH.parent / "traffic_limit.json"
-    if not tl_cfg.exists():
-        return None
-    try:
-        data = json.loads(tl_cfg.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {
-                "enabled": True,
-                "limit_gb": data.get("limit_gb"),
-                "reset_day": data.get("reset_day", 1),
-                "exceeded": (STATE_FILE_PATH.parent / "traffic_limit_exceeded").exists(),
-            }
-    except Exception:
-        pass
-    return None
-
-
 def _write_apply_pending(reason: str) -> bool:
     ap = _apply_pending_path()
     if not ap.parent.exists():
@@ -1822,7 +1804,6 @@ def _build_node_status_payload(
         "sni_routes": _get_sni_routes(links_data),
         "xhttp_locations": _get_xhttp_location_routes(),
         "inbounds": get_all_managed_inbounds(),
-        "traffic_limit": _load_traffic_limit_summary(),
         "bot_connected": bool(bot_status.get("connected")),
         "bot_last_seen_at": bot_status.get("last_seen_at"),
         "system_load": load_info,
@@ -2251,7 +2232,6 @@ def _sync_client_cached_lookup_sync(
 
 
 @app.post("/v1/clients/sync")
-@app.post("/v1/clients")
 async def sync_client(req: ClientSyncRequest, _: bool = Depends(verify_api_key)) -> Dict[str, Any]:
     """
     Brings client's status across all inbounds to the desired state with two-phase epoch fencing,
@@ -2861,165 +2841,6 @@ def _sync_client_unlocked_sync(
     return resp
 
 
-def _delete_client_sync(
-    clean_uuid: str,
-    version: Optional[int],
-    service: Optional[str],
-) -> Dict[str, Any]:
-    node_meta = get_node_state_metadata()
-    node_role = str(node_meta.get("role") or "").strip().lower()
-    if node_role in ("eu_hub", "exit_node"):
-        curr_ep = (epoch_manager.get_current_running_epoch() if epoch_manager else "") or ""
-        return {
-            "status": "success",
-            "message": f"Client deprovision is a no-op on {node_role} node",
-            "inbounds": [],
-            "running_epoch": curr_ep,
-        }
-
-    eff_service = resolve_effective_service(service) if service else None
-    target_inbounds = get_target_inbounds(service=eff_service) if eff_service else get_all_managed_inbounds()
-    if not target_inbounds:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="No managed Xray inbounds configured on node",
-        )
-
-    current_epoch = epoch_manager.get_current_running_epoch() if epoch_manager else None
-    if not current_epoch and epoch_manager:
-        current_epoch = epoch_manager.load_state().get("node_epoch")
-    if not current_epoch:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Node epoch is unavailable: Xray not running or persistent storage degraded",
-        )
-    sync_active_users_with_epoch(current_epoch)
-
-    # Monotonic version check
-    if version is not None:
-        entries = client_store.load_client_entries()
-        curr_entry = entries.get(clean_uuid)
-        if curr_entry:
-            service_states = (
-                curr_entry.get("service_states")
-                if isinstance(curr_entry.get("service_states"), dict)
-                else {}
-            )
-            if eff_service:
-                curr_svc_state = (
-                    service_states.get(eff_service, {})
-                    if isinstance(service_states.get(eff_service), dict)
-                    else {}
-                )
-                curr_ver = curr_svc_state.get("version")
-                is_tombstone = curr_svc_state.get("tombstone", False)
-            else:
-                curr_ver = curr_entry.get("version")
-                is_tombstone = curr_entry.get("tombstone", False)
-
-            if curr_ver is not None and version == curr_ver and is_tombstone:
-                return {
-                    "status": "ok",
-                    "client_id": clean_uuid,
-                    "result": "applied",
-                    "state": "disabled",
-                    "version": curr_ver,
-                    "idempotent": True,
-                    "tombstone": True,
-                    "inbounds": target_inbounds,
-                }
-
-            if curr_ver is not None and (
-                version < curr_ver or (is_tombstone and version <= curr_ver)
-            ):
-                return {
-                    "status": "ok",
-                    "client_id": clean_uuid,
-                    "result": "already_newer",
-                    "fenced": True,
-                    "version": curr_ver,
-                    "inbounds": target_inbounds,
-                }
-
-    entries_for_del = client_store.load_client_entries()
-    stored_del_entry = (
-        entries_for_del.get(clean_uuid) if isinstance(entries_for_del, dict) else None
-    )
-    failed_inbounds: List[str] = []
-    for tag in target_inbounds:
-        try:
-            em = _xray_email_for_inbound(
-                clean_uuid,
-                tag,
-                eff_service,
-                stored_entry=stored_del_entry,
-            )
-            grpc_client.remove_user(tag, clean_uuid, email=em)
-        except Exception as e:
-            logger.error(
-                "Failed to delete user %s from inbound %s: %s", _mask_uuid(clean_uuid), tag, e
-            )
-            failed_inbounds.append(tag)
-
-    if failed_inbounds:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to remove user from inbounds: {failed_inbounds}",
-        )
-
-    epoch_after = epoch_manager.get_current_running_epoch() if epoch_manager else current_epoch
-    if epoch_after != current_epoch:
-        raise HTTPException(
-            status_code=status.HTTP_412_PRECONDITION_FAILED,
-            detail="epoch_drift_during_mutation: Xray instance changed during delete",
-        )
-
-    try:
-        client_store.delete_client(clean_uuid, version=version, service=eff_service)
-    except Exception as e:
-        logger.error("Could not delete client tombstone from store: %s", e)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to persist client tombstone to disk",
-        ) from e
-
-    completed_idempotent_ops.evict_by_client_id(clean_uuid)
-
-    return {
-        "status": "ok",
-        "client_id": clean_uuid,
-        "result": "applied",
-        "action": "deleted",
-        "fenced": False,
-        "version": version,
-        "service": eff_service,
-        "inbounds": target_inbounds,
-    }
-
-
-@app.delete("/v1/clients/{uuid}")
-async def delete_client(
-    uuid: str,
-    version: Optional[int] = None,
-    service: Optional[str] = None,
-    _: bool = Depends(verify_api_key),
-) -> Dict[str, Any]:
-    """
-    Deletes client from managed inbounds (optionally scoped by service) with lock & epoch fencing.
-    """
-    try:
-        clean_uuid = str(uuid_lib.UUID(uuid.strip())).lower()
-    except ValueError:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Invalid UUID: {uuid}",
-        ) from None
-
-    uuid_lock = await _get_inflight_op_lock(f"uuid:{clean_uuid}")
-    async with _state_mutation_lock, uuid_lock:
-        return await asyncio.to_thread(_delete_client_sync, clean_uuid, version, service)
-
-
 def _inventory_entry_version(
     stored_entry: Optional[Dict[str, Any]],
     eff_service: Optional[str],
@@ -3156,7 +2977,6 @@ def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[
 
 
 @app.post("/v1/clients/inventory")
-@app.get("/v1/clients/inventory")
 async def get_clients_inventory(
     req: Optional[InventoryRequest] = None,
     _: bool = Depends(verify_api_key),

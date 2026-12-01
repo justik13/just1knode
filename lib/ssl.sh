@@ -171,9 +171,7 @@ if [[ -d "$XRAY_TLS_DIR" ]]; then
     fi
 fi
 
-if [ ! -f /etc/just1knode/traffic_limit_exceeded ]; then
-    systemctl restart xray 2>/dev/null || true
-fi
+systemctl restart xray 2>/dev/null || true
 if [[ -f /etc/systemd/system/xray-api.service ]]; then
     sleep 1
     if ! systemctl is-active --quiet xray-api 2>/dev/null; then

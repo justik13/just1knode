@@ -331,13 +331,6 @@ def main():
             tls_cfg["fingerprint"] = "firefox"
         else:
             tls_cfg["fingerprint"] = "unsafe"
-        for ca_path in ("/usr/local/share/ca-certificates/just1k-internal-ca.crt", "/etc/just1knode/ca.crt"):
-            if os.path.isfile(ca_path):
-                tls_cfg["certificates"] = [{
-                    "certificateFile": ca_path,
-                    "usage": "verify",
-                }]
-                break
         ob = {
             "tag": ob_tag,
             "protocol": "vless",

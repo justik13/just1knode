@@ -59,6 +59,13 @@ PYEOF
         read -rp "Выберите действие [0-1]: " b_choice || true
         case "$b_choice" in
             1)
+                local confirm_reset=""
+                read -rp "Сбросить links.json и очистить все связи узла? [y/N]: " confirm_reset || true
+                if [[ ! "$confirm_reset" =~ ^[Yy]$ ]]; then
+                    warn "Сброс отменён."
+                    sleep 1
+                    continue
+                fi
                 save_links_json "{}"
                 apply_v2_hub_configuration || true
                 log "✔ Синхронизированные связи очищены."
