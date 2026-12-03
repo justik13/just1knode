@@ -2350,18 +2350,18 @@ def _batch_sync_clients_sync(req: ClientBatchSyncRequest) -> Dict[str, Any]:
                         disk_entry = entries.get(c_uid)
                         if isinstance(disk_entry, dict):
                             svc_key = client_store.canonicalize_service(svc)
-                            svc_states = disk_entry.get("service_states") or {}
-                            disk_svc = svc_states.get(svc_key) if svc_key else None
-                            disk_tomb = (
-                                disk_svc.get("tombstone", False)
-                                if isinstance(disk_svc, dict)
-                                else disk_entry.get("tombstone", False)
-                            )
-                            disk_ver = (
-                                disk_svc.get("version")
-                                if isinstance(disk_svc, dict)
-                                else disk_entry.get("version")
-                            )
+                            svc_states = disk_entry.get("service_states")
+                            if isinstance(svc_states, dict):
+                                disk_svc = svc_states.get(svc_key) if svc_key else None
+                                if isinstance(disk_svc, dict):
+                                    disk_tomb = bool(disk_svc.get("tombstone", False))
+                                    disk_ver = disk_svc.get("version")
+                                else:
+                                    disk_tomb = False
+                                    disk_ver = None
+                            else:
+                                disk_tomb = bool(disk_entry.get("tombstone", False))
+                                disk_ver = disk_entry.get("version")
                             if disk_tomb or (ver is not None and disk_ver is not None and disk_ver > ver):
                                 continue
                         client_store._mutate_entry(

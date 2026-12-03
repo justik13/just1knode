@@ -136,7 +136,11 @@ print(
         prev_xray_bak="$(mktemp "${cfg_file}.bak.XXXXXX" 2>/dev/null || mktemp)"
         cp -f "$cfg_file" "$prev_xray_bak" 2>/dev/null || true
     fi
-    mv -f "$tmp_xray" "$cfg_file"
+    if [[ ! -f "$cfg_file" ]] || ! cmp -s "$tmp_xray" "$cfg_file"; then
+        mv -f "$tmp_xray" "$cfg_file"
+    else
+        rm -f "$tmp_xray" 2>/dev/null || true
+    fi
     ensure_xray_config_permissions "$cfg_file"
 
     install_nginx_if_missing
