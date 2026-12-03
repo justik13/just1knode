@@ -3,11 +3,9 @@
 # JUST1KNODE v2 - Единый сборщик Xray, Nginx HTTP/Stream и UFW для ролей v2
 # =============================================================================
 
-_cleanup_legacy_stream443() {
+_tune_nginx_main_conf() {
     local nginx_dir="${NGINX_CONF_DIR:-/etc/nginx}"
     local main_conf="${nginx_dir}/nginx.conf"
-    local stream_conf="${nginx_dir}/just1k-stream443.conf"
-    rm -f "$stream_conf" "${nginx_dir}/conf.d/just1k-stream443.conf" "${nginx_dir}/streams-enabled/just1k-stream443.conf" 2>/dev/null || true
     [[ -f "$main_conf" ]] || return 0
     python3 - "$main_conf" <<'PYEOF'
 import os, re, sys, tempfile
@@ -15,15 +13,9 @@ main_conf = sys.argv[1]
 with open(main_conf, "r", encoding="utf-8", errors="replace") as f:
     text = f.read()
 cleaned = re.sub(
-    r"\n?# JUST1KNODE STREAM443 START.*?# JUST1KNODE STREAM443 END\n?",
-    "\n",
-    text,
-    flags=re.DOTALL,
-)
-cleaned = re.sub(
     r"(events\s*\{[^}]*?worker_connections\s+)\d+(\s*;)",
     r"\g<1>4096\g<2>",
-    cleaned,
+    text,
     count=1,
     flags=re.DOTALL,
 )
@@ -186,7 +178,7 @@ print(
             rm -f "${nginx_dir}/sites-enabled/just1k-fallback80.conf" 2>/dev/null || true
         fi
     fi
-    _cleanup_legacy_stream443
+    _tune_nginx_main_conf
     rm -f "$tmp_nginx" 2>/dev/null || true
 
     if ! nginx -t >/dev/null 2>&1; then

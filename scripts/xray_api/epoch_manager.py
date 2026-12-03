@@ -4,6 +4,7 @@ import os
 import secrets
 import time
 import uuid
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any
@@ -117,10 +118,8 @@ class EpochManager:
             logger.error("Failed to save epoch state to %s: %s", self.file_path, e)
             return False
         finally:
-            try:
+            with suppress(Exception):
                 temp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
 
     def _read_proc_stat(self, pid: int) -> Optional[int]:
         """Extracts field 22 (starttime) from /proc/<pid>/stat safely."""
@@ -155,10 +154,7 @@ class EpochManager:
                 parts = [p for p in cmdline.split("\0") if p]
                 if parts:
                     exe_name = Path(parts[0]).name
-                    if exe_name == "xray":
-                        return True
-                    # Reject wrappers/interpreters whose paths happen to contain "xray" (e.g. xray-api)
-                    return False
+                    return exe_name == "xray"
             except Exception:
                 pass
 
@@ -255,6 +251,27 @@ class EpochManager:
         state = self.load_state()
         return state.get("node_epoch")
 
+    @contextmanager
+    def _lock_file(self):
+        if fcntl is None:
+            yield
+            return
+        locked = False
+        try:
+            with open(self.lock_path, "a") as lock_fd:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+                locked = True
+                try:
+                    yield
+                finally:
+                    with suppress(Exception):
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        except Exception as e:
+            if locked:
+                raise
+            logger.debug("Could not acquire file lock: %s", e)
+            yield
+
     def get_process_and_epoch(
         self,
     ) -> tuple[Optional[int], Optional[int], Optional[str], Optional[str]]:
@@ -268,15 +285,7 @@ class EpochManager:
             return None, None, boot_id, None
 
         self._ensure_dir()
-        lock_fd = None
-        if fcntl is not None:
-            try:
-                lock_fd = open(self.lock_path, "a")
-                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
-            except Exception as e:
-                logger.debug("Could not acquire file lock: %s", e)
-
-        try:
+        with self._lock_file():
             state = self.load_state()
             saved_epoch = state.get("node_epoch")
             saved_pid = state.get("xray_pid")
@@ -302,17 +311,6 @@ class EpochManager:
                     return pid, starttime, boot_id, None
                 return pid, starttime, boot_id, new_epoch
             return pid, starttime, boot_id, saved_epoch
-        finally:
-            if fcntl is not None and lock_fd is not None:
-                try:
-                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        lock_fd.close()
-                    except Exception:
-                        pass
 
     def get_current_running_epoch(self) -> Optional[str]:
         """
@@ -321,34 +319,3 @@ class EpochManager:
         """
         _pid, _starttime, _boot_id, epoch = self.get_process_and_epoch()
         return epoch
-
-    def get_current_epoch(self) -> str:
-        """
-        Returns the current active epoch.
-        If xray was restarted (PID or starttime changed), generates and persists a new epoch.
-        """
-        _pid, _starttime, _boot_id, epoch = self.get_process_and_epoch()
-        if epoch is not None:
-            return epoch
-
-        state = self.load_state()
-        saved_epoch = state.get("node_epoch")
-        if saved_epoch:
-            return saved_epoch
-
-        new_epoch = f"epoch_{int(time.time())}_{uuid.uuid4().hex[:12]}"
-        boot_id = self.get_system_boot_id()
-        self.save_state(new_epoch, None, None, boot_id)
-        return new_epoch
-
-    def get_state_summary(self) -> Dict[str, Any]:
-        pid, starttime, boot_id, running_epoch = self.get_process_and_epoch()
-        last_known = self.get_last_known_epoch()
-        return {
-            "node_epoch": running_epoch,
-            "boot_id": boot_id,
-            "starttime": starttime,
-            "last_known_epoch": last_known,
-            "xray_running": pid is not None,
-            "xray_pid": pid,
-        }

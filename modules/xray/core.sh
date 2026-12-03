@@ -798,8 +798,6 @@ update_node_post() {
         load_all_transport_modules || true
     fi
     heal_node_firewall_and_stealth
-    # Удаляем остатки снятого функционала лимита трафика (таймер/юниты/флаги) на обновляемых узлах
-    cleanup_legacy_traffic_limit
 
     local role
     role="$(get_state_val "role" "unconfigured")"

@@ -4,6 +4,7 @@
 Extracted from lib/builder.sh for modularity, clean error reporting, and testability.
 """
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -43,10 +44,8 @@ def load_json(path, default, fail_closed=False):
             except Exception:
                 pass
             finally:
-                try:
+                with contextlib.suppress(Exception):
                     lock_fd.close()
-                except Exception:
-                    pass
 
 
 def is_valid_ipv4(val):
@@ -61,9 +60,7 @@ def is_valid_fqdn(val):
     s = str(val or "").strip().lower().rstrip(".")
     if not s or len(s) > 253 or is_valid_ipv4(s):
         return False
-    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", s):
-        return False
-    return True
+    return bool(re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", s))
 
 
 def is_valid_uuid(val):
@@ -89,9 +86,7 @@ def is_valid_nginx_path(val):
         return False
     if not _SAFE_NGINX_PATH_RE.fullmatch(val):
         return False
-    if not val.rstrip("/"):
-        return False
-    return True
+    return bool(val.rstrip("/"))
 
 
 def is_valid_secret_base_path(val):
@@ -102,9 +97,7 @@ def is_valid_secret_base_path(val):
         return False
     if clean in ("/.", "/sub", "/std", "/none") or "/./" in clean or clean.endswith("/."):
         return False
-    if clean.startswith(("/sub/", "/std/")):
-        return False
-    return True
+    return not clean.startswith(("/sub/", "/std/"))
 
 
 def main():
@@ -829,7 +822,7 @@ def main():
                 if sub_prefix != "/sub" and not sub_prefix.startswith("/sub/") and is_valid_nginx_path(sub_prefix):
                     loc_blocks.append(_make_sub_proxy_loc(sub_prefix))
 
-            def make_xhttp_loc(c_path_raw, upstream_name, sp):
+            def make_xhttp_loc(c_path_raw, upstream_name):
                 cp = str(c_path_raw or "").rstrip("/")
                 if not is_valid_nginx_path(cp):
                     sys.stderr.write(f"ERROR: unsafe nginx location path rejected: {c_path_raw!r}\n")
@@ -868,12 +861,12 @@ def main():
                 m_cfg = modules.get(ck, {})
                 c_path = str(m_cfg.get("path") or f"{secret_base}/{sp['subpath']}").rstrip("/")
                 seen_loc_paths.add(c_path)
-                loc_blocks.append(make_xhttp_loc(c_path, sp["upstream"], sp))
-            for r_path, r_upstream, r_sp in location_nginx_routes:
+                loc_blocks.append(make_xhttp_loc(c_path, sp["upstream"]))
+            for r_path, r_upstream, _r_sp in location_nginx_routes:
                 cp = str(r_path).rstrip("/")
                 if cp and cp not in seen_loc_paths:
                     seen_loc_paths.add(cp)
-                    loc_blocks.append(make_xhttp_loc(cp, r_upstream, r_sp))
+                    loc_blocks.append(make_xhttp_loc(cp, r_upstream))
             cdn_doms = [str(state.get("cdn_domain") or "").strip()]
             for ck in active_cdns:
                 m_cfg = modules.get(ck, {})

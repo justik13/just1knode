@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import time
 import uuid as uuid_lib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Dict, Iterator
 
@@ -48,20 +48,16 @@ class DurableIdempotencyStore:
                     )
                     """
                 )
-                try:
+                with suppress(sqlite3.OperationalError):
                     conn.execute("ALTER TABLE idempotent_ops ADD COLUMN client_id TEXT")
-                except sqlite3.OperationalError:
-                    pass
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_idempotent_ops_created ON idempotent_ops(created_at)"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_idempotent_ops_client_id ON idempotent_ops(client_id)"
                 )
-            try:
+            with suppress(Exception):
                 self.db_path.chmod(0o660)
-            except Exception:
-                pass
         except Exception as e:
             logger.warning(
                 "Failed to initialize idempotency db at %s: %s", self.db_path, e

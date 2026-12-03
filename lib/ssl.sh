@@ -53,8 +53,7 @@ deploy_certbot_renewal_hook() {
 FLAG="/run/just1knode_certbot_opened_80"
 NGX_FLAG="/run/just1knode_certbot_stopped_nginx"
 CTR_FLAG="/run/just1knode_certbot_stopped_containers"
-LEGACY_CTR_FLAG="/run/just1knode_certbot_stopped_container"
-rm -f "$FLAG" "$NGX_FLAG" "$CTR_FLAG" "$LEGACY_CTR_FLAG" 2>/dev/null || true
+rm -f "$FLAG" "$NGX_FLAG" "$CTR_FLAG" 2>/dev/null || true
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     if ! ufw status 2>/dev/null | grep -qE "(^|[[:space:]])80/tcp[[:space:]]+ALLOW"; then
         if ufw allow 80/tcp comment "certbot temp http-01" >/dev/null 2>&1; then
@@ -113,22 +112,19 @@ EOF
 FLAG="/run/just1knode_certbot_opened_80"
 NGX_FLAG="/run/just1knode_certbot_stopped_nginx"
 CTR_FLAG="/run/just1knode_certbot_stopped_containers"
-LEGACY_CTR_FLAG="/run/just1knode_certbot_stopped_container"
 if [[ -f "$NGX_FLAG" ]]; then
     rm -f "$NGX_FLAG" 2>/dev/null || true
     systemctl start nginx 2>/dev/null || true
 fi
-for cfile in "$CTR_FLAG" "$LEGACY_CTR_FLAG"; do
-    if [[ -f "$cfile" ]]; then
-        while IFS= read -r c_name; do
-            [[ -n "$c_name" ]] || continue
-            if command -v docker >/dev/null 2>&1; then
-                docker start "$c_name" >/dev/null 2>&1 || true
-            fi
-        done < "$cfile"
-        rm -f "$cfile" 2>/dev/null || true
-    fi
-done
+if [[ -f "$CTR_FLAG" ]]; then
+    while IFS= read -r c_name; do
+        [[ -n "$c_name" ]] || continue
+        if command -v docker >/dev/null 2>&1; then
+            docker start "$c_name" >/dev/null 2>&1 || true
+        fi
+    done < "$CTR_FLAG"
+    rm -f "$CTR_FLAG" 2>/dev/null || true
+fi
 if [[ -f "$FLAG" ]]; then
     rm -f "$FLAG" 2>/dev/null || true
     ufw delete allow 80/tcp >/dev/null 2>&1 || true

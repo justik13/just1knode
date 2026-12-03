@@ -1008,30 +1008,6 @@ _ensure_iptables_jump_first() {
     iptables -I "$chain" 1 -j "$target"
 }
 
-_cleanup_legacy_ufw_before_rules_antiabuse() {
-    local before_rules="/etc/ufw/before.rules"
-    if [[ -f "$before_rules" ]] && grep -Fq "# START JUST1KNODE ANTI-ABUSE" "$before_rules" 2>/dev/null; then
-        python3 -c "
-import os, re, tempfile, sys
-bf = sys.argv[1]
-try:
-    with open(bf, 'r', encoding='utf-8') as f:
-        content = f.read()
-    new_content = re.sub(r'# START JUST1KNODE ANTI-ABUSE.*?# END JUST1KNODE ANTI-ABUSE\n?', '', content, flags=re.DOTALL)
-    if new_content != content:
-        d = os.path.dirname(os.path.abspath(bf))
-        t_fd, t_path = tempfile.mkstemp(dir=d, suffix='.tmp')
-        with os.fdopen(t_fd, 'w', encoding='utf-8') as f:
-            f.write(new_content)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(t_path, bf)
-except Exception:
-    pass
-" "$before_rules" 2>/dev/null || true
-    fi
-}
-
 check_antiabuse_rules() {
     local missing=0
     iptables -L JUST1KNODE-ANTIABUSE >/dev/null 2>&1 || return 1
@@ -1076,9 +1052,6 @@ apply_antiabuse_protection() {
             echo "xt_string" >> /etc/modules-load.d/just1knode.conf 2>/dev/null || true
         fi
     fi
-
-    # Очистка устаревших правок в /etc/ufw/before.rules (при переходе со старой схемы)
-    _cleanup_legacy_ufw_before_rules_antiabuse
 
     iptables -N JUST1KNODE-ANTIABUSE 2>/dev/null || true
     iptables -F JUST1KNODE-ANTIABUSE
@@ -1162,9 +1135,6 @@ remove_antiabuse_protection() {
         iptables -X JUST1KNODE-ANTIABUSE 2>/dev/null || true
     fi
 
-    # Очистка возможных legacy-правил в /etc/ufw/before.rules
-    _cleanup_legacy_ufw_before_rules_antiabuse
-
     if [[ -f /etc/ufw/after.init ]] && grep -Fq "# START JUST1KNODE ANTI-ABUSE HOOK" /etc/ufw/after.init 2>/dev/null; then
         sed -i '/# START JUST1KNODE ANTI-ABUSE HOOK/,/# END JUST1KNODE ANTI-ABUSE HOOK/d' /etc/ufw/after.init 2>/dev/null || true
     fi
@@ -1182,35 +1152,6 @@ remove_antiabuse_protection() {
 
     set_state_val "abuse_protection" "disabled"
     log "✔ Правила сетевой защиты Anti-Abuse успешно очищены."
-}
-
-# Удаление остатков снятого функционала «лимит трафика хостинга» (юниты, конфиги, флаг).
-# Вызывается при update-post / reset / uninstall; идемпотентна, ошибки игнорируются.
-cleanup_legacy_traffic_limit() {
-    local systemd_dir="${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}"
-    local state_dir="${STATE_DIR:-/etc/just1knode}"
-    local had_units=0
-    local unit
-    for unit in just1knode-traffic-limit.timer just1knode-traffic-limit.service just1knode-traffic.timer just1knode-traffic.service; do
-        if [[ -e "${systemd_dir}/${unit}" ]]; then
-            had_units=1
-        fi
-        if command -v systemctl >/dev/null 2>&1; then
-            systemctl stop "$unit" 2>/dev/null || true
-            systemctl disable "$unit" 2>/dev/null || true
-        fi
-        rm -f "${systemd_dir}/${unit}" 2>/dev/null || true
-    done
-    if [[ -e "${systemd_dir}/xray.service.d/traffic-cutoff.conf" ]]; then
-        rm -f "${systemd_dir}/xray.service.d/traffic-cutoff.conf" 2>/dev/null || true
-        rmdir "${systemd_dir}/xray.service.d" 2>/dev/null || true
-        had_units=1
-    fi
-    rm -f "${state_dir}"/traffic_limit*.json "${state_dir}/traffic_limit_exceeded" 2>/dev/null || true
-    if [[ $had_units -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
-        systemctl daemon-reload 2>/dev/null || true
-        systemctl reset-failed just1knode-traffic-limit.service just1knode-traffic-limit.timer just1knode-traffic.service just1knode-traffic.timer 2>/dev/null || true
-    fi
 }
 
 normalize_domain() {

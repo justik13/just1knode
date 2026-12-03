@@ -1,6 +1,7 @@
 import logging
 import sys
 import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -60,10 +61,8 @@ class XrayGrpcClient:
     def close(self) -> None:
         with self._lock:
             if self._channel is not None:
-                try:
+                with suppress(Exception):
                     self._channel.close()
-                except Exception:
-                    pass
                 self._channel = None
 
     def is_healthy(self) -> bool:
