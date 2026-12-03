@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from tests._xray_api_loader import load_xray_api_app
+from _xray_api_loader import load_xray_api_app
 
 
 class _FakeGrpcClient:

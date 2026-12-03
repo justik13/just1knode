@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._xray_api_loader import load_xray_api_app
+from _xray_api_loader import load_xray_api_app
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BASE_SH = REPO_ROOT / "modules" / "roles" / "base.sh"
