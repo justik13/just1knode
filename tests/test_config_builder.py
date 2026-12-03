@@ -143,17 +143,30 @@ def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path
 
 
 def test_eu_hub_has_no_freedom_and_disables_utls_to_exit(tmp_path: Path) -> None:
+    eu_self_uuid = str(uuid.uuid4())
+    route_uuid = str(uuid.uuid4())
+    legacy_ru_uuid = str(uuid.uuid4())
     state = {
         "role": "eu_hub",
         "domain": "eu.example.net",
-        "tunnel_uuid": str(uuid.uuid4()),
+        "tunnel_uuid": eu_self_uuid,
     }
     links = {
         "incoming_ru_hubs": [
-            {"code": "ru1", "uuid": str(uuid.uuid4()), "route_user": "ru1@just1k"}
+            {"code": "ru1", "uuid": legacy_ru_uuid, "route_user": "ru1@just1k"}
+        ],
+        "routes": [
+            {
+                "code": "fi1",
+                "exit_id": "10",
+                "exit_code": "fi1",
+                "ingress_uuid": route_uuid,
+                "route_user": "route-fi1@just1k",
+            }
         ],
         "exit_nodes": [
             {
+                "id": "10",
                 "code": "fi1",
                 "ip": "203.0.113.10",
                 "port": 443,
@@ -170,6 +183,12 @@ def test_eu_hub_has_no_freedom_and_disables_utls_to_exit(tmp_path: Path) -> None
     assert any(ob.get("protocol") == "blackhole" for ob in cfg["outbounds"])
     exit_ob = next(ob for ob in cfg["outbounds"] if ob.get("tag") == "exit-fi1")
     assert exit_ob["streamSettings"]["tlsSettings"]["fingerprint"] == "unsafe"
+
+    inbound = next(ib for ib in cfg["inbounds"] if ib.get("tag") == "inbound-tls")
+    client_ids = {c["id"] for c in inbound["settings"]["clients"]}
+    assert client_ids == {route_uuid}
+    assert eu_self_uuid not in client_ids
+    assert legacy_ru_uuid not in client_ids
 
 
 def test_exit_node_uses_sockopt_domain_strategy_without_legacy_settings(tmp_path: Path) -> None:

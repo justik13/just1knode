@@ -913,12 +913,7 @@ def main():
             if uid not in in_clients_map or override:
                 in_clients_map[uid] = {"id": uid, "email": email, "flow": "xtls-rprx-vision"}
 
-        add_hub_client(t_uuid, "ru-hub@just1k")
-        for item in (links.get("incoming_ru_hubs") or []):
-            if isinstance(item, dict):
-                u = str(item.get("uuid") or item.get("ingress_uuid") or "").strip()
-                em = str(item.get("route_user") or item.get("email") or f"ingress-{clean_code(item.get('code'), 'ru')}@just1k")
-                add_hub_client(u, em, override=bool(item.get("route_user") or item.get("email")))
+        # Strict v2: eu_hub ingress accepts ONLY per-exit deterministic route UUIDs
         for item in (links.get("routes") or []):
             if isinstance(item, dict) and item.get("ingress_uuid"):
                 em = str(item.get("route_user") or f"ingress-{clean_code(item.get('code'), 'rt')}@just1k")
