@@ -245,6 +245,7 @@ class NodeLinksUpdateRequest(BaseModel):
     exit_nodes: Optional[List[BridgeSpec]] = None
     allowed_ru_ips: Optional[List[str]] = None
     allowed_hub_ips: Optional[List[str]] = None
+    # Deprecated legacy field kept optional for rolling deploy compatibility; ignored by builder.
     incoming_ru_hubs: Optional[List[IncomingHubSpec]] = None
     incoming_hubs: Optional[List[IncomingHubSpec]] = None
     routes: Optional[List[HubRouteSpec]] = None

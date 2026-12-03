@@ -33,7 +33,7 @@ for x in (lk.get("allowed_ru_ips") or []):
     s = str(s or "").strip()
     if s and s != "-" and s not in ips:
         ips.append(s)
-for arr_k in ("incoming_ru_hubs", "incoming_hubs"):
+for arr_k in ("incoming_hubs",):
     for item in (lk.get(arr_k) or []):
         if isinstance(item, dict):
             s = str(item.get("ip") or "").strip()
@@ -119,7 +119,7 @@ for x in (lk.get("allowed_ru_ips") or []):
     s = str(s or "").strip()
     if s and s != "-":
         ru.add(s)
-for arr_k in ("incoming_ru_hubs", "incoming_hubs"):
+for arr_k in ("incoming_hubs",):
     for item in (lk.get(arr_k) or []):
         if isinstance(item, dict):
             s = str(item.get("ip") or "").strip()

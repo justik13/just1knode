@@ -720,7 +720,7 @@ for k in keys:
                 add_ip(x)
 
 if mode == "eu_hub":
-    for arr_k in ("incoming_ru_hubs", "incoming_hubs"):
+    for arr_k in ("incoming_hubs",):
         for item in (lk.get(arr_k) or []):
             if isinstance(item, dict):
                 add_ip(item.get("ip"))
@@ -810,7 +810,7 @@ def extract_ips(d, keys, arr_keys=()):
 lk = load_d(links_path)
 st = load_d(state_path)
 if mode == "eu_hub":
-    lk_ips = extract_ips(lk, ("allowed_ru_ips",), ("incoming_ru_hubs", "incoming_hubs"))
+    lk_ips = extract_ips(lk, ("allowed_ru_ips",), ("incoming_hubs",))
     st_ips = extract_ips(st, ("allowed_ru_ips",))
 else:
     lk_ips = extract_ips(lk, ("allowed_hub_ips", "allowed_ru_ips", "eu_hub_ips"), ("incoming_hubs", "incoming_eu_hubs"))
@@ -883,19 +883,22 @@ if os.path.exists(cfg_file):
         sys.stderr.write('Error parsing Xray config: ' + str(e) + '\\n')
         sys.exit(1)
 
-def_port = xray_inbound_ports.get('just1k-wl-default', 8003)
 lines = [
     '# =============================================================================',
     '# Persistent Keepalive Upstream Pools for Xray XHTTP (Zero TIME_WAIT)',
     '# =============================================================================',
-    'upstream xray_xhttp_default {',
-    f'    server 127.0.0.1:{def_port};',
-    '    keepalive 128;',
-    '    keepalive_requests 100000;',
-    '    keepalive_timeout 300s;',
-    '}',
-    ''
 ]
+if 'just1k-wl-default' in xray_inbound_ports:
+    def_port = xray_inbound_ports['just1k-wl-default']
+    lines.extend([
+        'upstream xray_xhttp_default {',
+        f'    server 127.0.0.1:{def_port};',
+        '    keepalive 128;',
+        '    keepalive_requests 100000;',
+        '    keepalive_timeout 300s;',
+        '}',
+        '',
+    ])
 
 seen_codes = set()
 for t, p in xray_inbound_ports.items():
