@@ -1747,6 +1747,17 @@ def _get_system_load_info(disk_usage_info: Dict[str, Any] | None = None) -> Dict
     }
 
 
+def _parse_relay_port(raw_val: Any) -> int:
+    """Parse and validate EU hub relay_port (1..65535), falling back to 443."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return 443
+    try:
+        port = int(str(raw_val).strip())
+    except (ValueError, TypeError):
+        return 443
+    return port if 1 <= port <= 65535 else 443
+
+
 def _build_node_status_payload(
     *,
     is_running: bool = True,
@@ -1773,6 +1784,7 @@ def _build_node_status_payload(
         "role": str(node_meta.get("role") or ""),
         "country_code": str(node_meta.get("country_code") or ""),
         "domain": domain_str,
+        "relay_port": _parse_relay_port(node_meta.get("relay_port")),
         "cdn_domain": get_cdn_domain(),
         "cdn_domains": get_cdn_domains(),
         "sub_path_prefix": get_sub_path_prefix(),
