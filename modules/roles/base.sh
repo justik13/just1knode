@@ -199,10 +199,68 @@ apply_v2_hub_configuration() {
     local xray_cfg="${XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
     local applied_hash_file="${state_dir}/.applied_xray_hash"
     local applied_hash=""
+    local xray_cfg_hash_before=""
     LAST_APPLY_ERROR=""
     if [[ -f "$applied_hash_file" && ! -L "$applied_hash_file" ]]; then
         applied_hash="$(tr -d '[:space:]' < "$applied_hash_file" 2>/dev/null || true)"
     fi
+    if [[ -f "$xray_cfg" && ! -L "$xray_cfg" ]]; then
+        xray_cfg_hash_before="$(sha256sum "$xray_cfg" 2>/dev/null | awk '{print $1}')"
+    fi
+
+    _nginx_config_fingerprint() {
+        local d="$1"
+        local items=(
+            "file:${d}/nginx.conf"
+            "file:${d}/sites-available/just1k-ru-hub.conf"
+            "file:${d}/conf.d/just1k-xhttp-upstreams.conf"
+            "file:${d}/sites-available/just1k-fallback80.conf"
+            "file:${d}/sites-available/just1k-vless-api.conf"
+            "link:${d}/sites-enabled/just1k-ru-hub.conf"
+            "link:${d}/sites-enabled/just1k-fallback80.conf"
+            "link:${d}/sites-enabled/just1k-vless-api.conf"
+            "link:${d}/sites-enabled/default"
+        )
+        local item kind path h
+        {
+            for item in "${items[@]}"; do
+                kind="${item%%:*}"
+                path="${item#*:}"
+                if [[ "$kind" == "file" ]]; then
+                    if [[ -f "$path" ]]; then
+                        h="$(sha256sum "$path" 2>/dev/null | awk '{print $1}')"
+                        printf '%s=%s\n' "$path" "$h"
+                    else
+                        printf '%s=MISSING\n' "$path"
+                    fi
+                else
+                    if [[ -L "$path" ]]; then
+                        printf '%s=LINK:%s\n' "$path" "$(readlink "$path" 2>/dev/null || true)"
+                    elif [[ -e "$path" ]]; then
+                        printf '%s=EXISTS\n' "$path"
+                    else
+                        printf '%s=ABSENT\n' "$path"
+                    fi
+                fi
+            done
+        } | sha256sum 2>/dev/null | awk '{print $1}'
+    }
+
+    _write_applied_xray_hash() {
+        local hash_val="$1"
+        [[ -n "$hash_val" ]] || return 0
+        if [[ -L "$applied_hash_file" ]]; then
+            warn "Обнаружен неожиданный symlink ${applied_hash_file} — удаление."
+            rm -f "$applied_hash_file" 2>/dev/null || true
+        fi
+        local tmp_hash
+        tmp_hash="$(mktemp "${state_dir}/.applied_xray_hash.XXXXXX" 2>/dev/null || true)"
+        if [[ -n "$tmp_hash" ]]; then
+            printf '%s\n' "$hash_val" > "$tmp_hash" 2>/dev/null || true
+            chmod 644 "$tmp_hash" 2>/dev/null || true
+            mv -f "$tmp_hash" "$applied_hash_file" 2>/dev/null || rm -f "$tmp_hash" 2>/dev/null || true
+        fi
+    }
 
     local prev_xray_cfg_bak=""
     if [[ -f "$xray_cfg" && ! -L "$xray_cfg" ]]; then
@@ -284,6 +342,9 @@ apply_v2_hub_configuration() {
         rm -f "$prev_xray_cfg_bak" "$prev_ngx_hub_bak" "$prev_ngx_up_bak" "$prev_ngx_fb_bak" "$prev_ngx_api_bak" 2>/dev/null || true
     }
 
+    local nginx_cfg_hash_before=""
+    nginx_cfg_hash_before="$(_nginx_config_fingerprint "$nginx_dir")"
+
     apply_node_sysctl_hardening
     _sync_all_role_certs
     if ! assemble_v2_hub_config; then
@@ -296,6 +357,8 @@ apply_v2_hub_configuration() {
     if [[ -f "$xray_cfg" ]]; then
         xray_cfg_hash_after="$(sha256sum "$xray_cfg" 2>/dev/null | awk '{print $1}')"
     fi
+    local nginx_cfg_hash_after=""
+    nginx_cfg_hash_after="$(_nginx_config_fingerprint "$nginx_dir")"
 
     if ! nginx -t >/dev/null 2>&1; then
         nginx -t || true
@@ -311,12 +374,16 @@ apply_v2_hub_configuration() {
     fi
     if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]]; then
         systemctl restart nginx 2>/dev/null || systemctl reload nginx 2>/dev/null || true
-    else
+    elif [[ -z "$nginx_cfg_hash_before" || "$nginx_cfg_hash_before" != "$nginx_cfg_hash_after" ]] || ! systemctl is-active --quiet nginx; then
         systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
     fi
     deploy_xray_systemd_service
 
-    if [[ -n "$applied_hash" && -n "$xray_cfg_hash_after" && "$applied_hash" == "$xray_cfg_hash_after" ]] && systemctl is-active --quiet xray; then
+    local effective_applied_hash="${applied_hash:-$xray_cfg_hash_before}"
+    if [[ -n "$effective_applied_hash" && -n "$xray_cfg_hash_after" && "$effective_applied_hash" == "$xray_cfg_hash_after" ]] && systemctl is-active --quiet xray; then
+        if [[ -z "$applied_hash" ]]; then
+            _write_applied_xray_hash "$xray_cfg_hash_after"
+        fi
         ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
         ping_xray_api_health
     else
@@ -329,19 +396,7 @@ apply_v2_hub_configuration() {
             warn "Не удалось перезапустить службу Xray с новой конфигурацией!"
             return 1
         fi
-        if [[ -n "$xray_cfg_hash_after" ]]; then
-            if [[ -L "$applied_hash_file" ]]; then
-                warn "Обнаружен неожиданный symlink ${applied_hash_file} — удаление."
-                rm -f "$applied_hash_file" 2>/dev/null || true
-            fi
-            local tmp_hash
-            tmp_hash="$(mktemp "${state_dir}/.applied_xray_hash.XXXXXX" 2>/dev/null || true)"
-            if [[ -n "$tmp_hash" ]]; then
-                printf '%s\n' "$xray_cfg_hash_after" > "$tmp_hash" 2>/dev/null || true
-                chmod 644 "$tmp_hash" 2>/dev/null || true
-                mv -f "$tmp_hash" "$applied_hash_file" 2>/dev/null || rm -f "$tmp_hash" 2>/dev/null || true
-            fi
-        fi
+        _write_applied_xray_hash "$xray_cfg_hash_after"
         ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
         ping_xray_api_health
     fi
