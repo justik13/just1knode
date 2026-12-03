@@ -3,6 +3,7 @@ import logging
 import os
 import secrets
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 
@@ -17,13 +18,9 @@ logger = logging.getLogger("xray_api.client_store")
 class ClientStoreError(RuntimeError):
     """Raised when client store operations or file locking fail."""
 
-    pass
-
 
 class ClientStoreCorruptedError(ClientStoreError):
     """Raised when clients.json exists but is unparseable or corrupted."""
-
-    pass
 
 
 class ClientStore:
@@ -118,10 +115,8 @@ class ClientStore:
                 f.flush()
                 os.fsync(f.fileno())
             temp_path.replace(self.file_path)
-            try:
+            with suppress(Exception):
                 os.chmod(self.file_path, 0o660)
-            except Exception:
-                pass
             try:
                 dir_fd = os.open(
                     str(self.file_path.parent), getattr(os, "O_DIRECTORY", 0) | os.O_RDONLY
@@ -137,42 +132,30 @@ class ClientStore:
             logger.error("Failed to save clients to %s: %s", self.file_path, e)
             return False
         finally:
-            try:
+            with suppress(Exception):
                 temp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
 
-    def _acquire_lock(self):
+    @contextmanager
+    def _file_lock(self):
         if fcntl is None:
-            return None
-        lock_fd = None
+            yield
+            return
+        locked = False
         try:
-            lock_fd = open(self.lock_path, "a")
-            try:
-                os.chmod(self.lock_path, 0o660)
-            except Exception:
-                pass
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
-            return lock_fd
+            with open(self.lock_path, "a") as lock_fd:
+                with suppress(Exception):
+                    os.chmod(self.lock_path, 0o660)
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+                locked = True
+                try:
+                    yield
+                finally:
+                    with suppress(Exception):
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
         except Exception as e:
-            if lock_fd is not None:
-                try:
-                    lock_fd.close()
-                except Exception:
-                    pass
+            if locked:
+                raise
             raise ClientStoreError(f"Could not acquire client store lock {self.lock_path}: {e}") from e
-
-    def _release_lock(self, lock_fd):
-        if fcntl is not None and lock_fd is not None:
-            try:
-                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-            except Exception:
-                pass
-            finally:
-                try:
-                    lock_fd.close()
-                except Exception:
-                    pass
 
     @staticmethod
     def canonicalize_service(service: Optional[str]) -> Optional[str]:
@@ -194,9 +177,7 @@ class ClientStore:
             return False
         if svc_name == "white_internet" and cleaned.endswith(":std"):
             return False
-        if svc_name == "vless" and cleaned.endswith(":wi"):
-            return False
-        return True
+        return not (svc_name == "vless" and cleaned.endswith(":wi"))
 
     @classmethod
     def resolve_service_email(
@@ -480,28 +461,22 @@ class ClientStore:
         service: Optional[str] = None,
     ) -> None:
         self._ensure_dir()
-        lock_fd = self._acquire_lock()
-        try:
+        with self._file_lock():
             entries = self.load_client_entries()
             self._mutate_entry(
                 entries, client_uuid, active=True, version=version, email=email, service=service
             )
             if not self.save_client_entries(entries):
                 raise IOError(f"Failed to persist client addition to disk: {client_uuid}")
-        finally:
-            self._release_lock(lock_fd)
 
     def remove_client(
         self, client_uuid: str, version: Optional[int] = None, service: Optional[str] = None
     ) -> None:
         self._ensure_dir()
-        lock_fd = self._acquire_lock()
-        try:
+        with self._file_lock():
             entries = self.load_client_entries()
             self._mutate_entry(
                 entries, client_uuid, active=False, version=version, service=service
             )
             if not self.save_client_entries(entries):
                 raise IOError(f"Failed to persist client deactivation to disk: {client_uuid}")
-        finally:
-            self._release_lock(lock_fd)

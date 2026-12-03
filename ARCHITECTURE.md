@@ -32,7 +32,7 @@
   - `lib/common.sh` — логирование, межпроцессная блокировка `flock`, валидация IPv4/FQDN, sysctl hardening (BBR, отключение IPv6, ICMP stealth, conntrack), Zero-Lockout UFW и синхронизация белых списков портов (`8444`, `443`), `set_bot_ip`, генерация `just1k-xhttp-upstreams.conf`, правила iptables `JUST1KNODE-ANTIABUSE`.
   - `lib/state.sh` — атомарные операции с `state.json` и `links.json` (`fcntl.flock`, `O_NOFOLLOW`, `os.replace`), fail-closed защита от битого JSON (`.corrupted.bak`), helpers для `modules`.
   - `lib/module_loader.sh` — динамический загрузчик `modules/transports/*.sh` с изоляцией сбоев (проверка `bash -n`, контракта функций и JSON-метаданных/спецификаций, запись ошибок в `module_errors.json`), общий жизненный цикл CDN-модулей.
-  - `lib/builder.sh` — обёртка над `scripts/config_builder.py`: валидация `xray run -test`, выкладка конфигов Xray и Nginx, чистка legacy stream443, `nginx -t` с полным откатом при ошибке.
+  - `lib/builder.sh` — обёртка над `scripts/config_builder.py`: валидация `xray run -test`, выкладка конфигов Xray и Nginx, тюнинг `nginx.conf` (`worker_connections`, `worker_rlimit_nofile`), `nginx -t` с полным откатом при ошибке.
   - `lib/ssl.sh` — проверка/автовыпуск сертификатов Let's Encrypt (Standalone HTTP-01 с временным открытием `:80` и остановкой Nginx/Docker на `:80`), синхронизация копий в `/usr/local/etc/xray/tls/`, деплой renewal-хуков (`pre`/`post`/`deploy`).
   - `lib/backup.sh` — файловые бэкапы конфигов перед изменениями с ротацией (`BACKUP_RETENTION_COUNT`).
 - `modules/`:

@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import uuid as uuid_lib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
@@ -152,16 +152,12 @@ def _atomic_write_json(path: Path, payload: Any, mode: int = 0o660) -> None:
                     fp.write("\n")
                     fp.flush()
                     os.fsync(fp.fileno())
-                try:
+                with suppress(Exception):
                     os.chmod(tmp_path, mode)
-                except Exception:
-                    pass
                 os.replace(tmp_path, path)
             except Exception:
-                try:
+                with suppress(Exception):
                     tmp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
                 raise
         finally:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
@@ -366,20 +362,16 @@ def _record_bot_activity(bot_ip: Optional[str] = None) -> None:
     }
     try:
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        try:
+        with suppress(Exception):
             tmp_path.chmod(0o640)
-        except Exception:
-            pass
         tmp_path.replace(status_path)
         _last_bot_status_ts = now
         _last_bot_status_ip = clean_ip
     except Exception:
         pass
     finally:
-        try:
+        with suppress(Exception):
             tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
 
 
 def get_bot_status() -> Dict[str, Any]:
@@ -619,8 +611,7 @@ def get_all_managed_inbounds() -> List[str]:
                     tag = ib.get("tag", "")
                     # Match managed VLESS inbounds strictly by just1k-wl- and just1k-vless- namespaces
                     if protocol in ("vless", "vmess") and (
-                        tag.startswith("just1k-wl-")
-                        or tag.startswith("just1k-vless-")
+                        tag.startswith(("just1k-wl-", "just1k-vless-"))
                         or tag in ("just1k-wl-default", "just1k-vless-direct")
                     ):
                         config_tags.append(tag)
@@ -820,16 +811,6 @@ _last_restore_attempt_epoch: Optional[str] = None
 _RESTORE_FAILURE_COOLDOWN_SEC = 60.0
 
 
-def _entry_legacy_fallback_service(meta: Dict[str, Any]) -> str:
-    """Resolve canonical service for legacy entries lacking explicit service metadata."""
-    email_val = str(meta.get("email") or "").strip().lower()
-    if email_val.endswith(":wi"):
-        return "white_internet"
-    if email_val.endswith(":std"):
-        return "vless"
-    return resolve_effective_service(None)
-
-
 def _active_services_for_entry(meta: Dict[str, Any]) -> List[str]:
     """Return canonicalized active service namespaces for a stored client entry."""
     if meta.get("tombstone", False):
@@ -856,7 +837,7 @@ def _active_services_for_entry(meta: Dict[str, Any]) -> List[str]:
         return active
     if meta.get("service"):
         return [resolve_effective_service(str(meta["service"]))]
-    return [_entry_legacy_fallback_service(meta)]
+    return []
 
 
 def _is_entry_active_for_service(meta: Dict[str, Any], eff_service: Optional[str]) -> bool:
@@ -1086,10 +1067,13 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
                     "tags": [tag],
                     "_exit_keys": {exit_key},
                 }
-            elif len(entry["tags"]) < 2 and tag not in entry["tags"]:
-                if exit_key not in entry["_exit_keys"]:
-                    entry["tags"].append(tag)
-                    entry["_exit_keys"].add(exit_key)
+            elif (
+                len(entry["tags"]) < 2
+                and tag not in entry["tags"]
+                and exit_key not in entry["_exit_keys"]
+            ):
+                entry["tags"].append(tag)
+                entry["_exit_keys"].add(exit_key)
 
     std_cfg = links.get("standard") if isinstance(links.get("standard"), dict) else {}
     bi_cfg = links.get("bi") if isinstance(links.get("bi"), dict) else {}
@@ -1255,10 +1239,8 @@ def _probe_via_socks5_sync(
     finally:
         for s in (tls_sock, raw_sock):
             if s is not None:
-                try:
+                with suppress(Exception):
                     s.close()
-                except Exception:
-                    pass
 
 
 async def _run_bridge_probe_cycle() -> None:
@@ -1374,7 +1356,7 @@ async def _bridge_probe_loop() -> None:
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(_app: FastAPI):
     # Startup: restore clients to Xray strictly as ephemeral hints
     node_sync_state["status"] = "unsynchronized"
     node_sync_state["last_synced_at"] = None
@@ -2359,40 +2341,36 @@ def _batch_sync_clients_sync(req: ClientBatchSyncRequest) -> Dict[str, Any]:
                 failed[str(item.uuid)] = str(exc)
     finally:
         if pending_mutations:
-            lock_fd = None
             persist_error: Optional[Exception] = None
             try:
                 client_store._ensure_dir()
-                lock_fd = client_store._acquire_lock()
-                entries = client_store.load_client_entries()
-                for c_uid, is_act, ver, em, svc, _init_st in pending_mutations:
-                    disk_entry = entries.get(c_uid)
-                    if isinstance(disk_entry, dict):
-                        svc_key = client_store.canonicalize_service(svc)
-                        svc_states = disk_entry.get("service_states") or {}
-                        disk_svc = svc_states.get(svc_key) if svc_key else None
-                        disk_tomb = (
-                            disk_svc.get("tombstone", False)
-                            if isinstance(disk_svc, dict)
-                            else disk_entry.get("tombstone", False)
+                with client_store._file_lock():
+                    entries = client_store.load_client_entries()
+                    for c_uid, is_act, ver, em, svc, _init_st in pending_mutations:
+                        disk_entry = entries.get(c_uid)
+                        if isinstance(disk_entry, dict):
+                            svc_key = client_store.canonicalize_service(svc)
+                            svc_states = disk_entry.get("service_states") or {}
+                            disk_svc = svc_states.get(svc_key) if svc_key else None
+                            disk_tomb = (
+                                disk_svc.get("tombstone", False)
+                                if isinstance(disk_svc, dict)
+                                else disk_entry.get("tombstone", False)
+                            )
+                            disk_ver = (
+                                disk_svc.get("version")
+                                if isinstance(disk_svc, dict)
+                                else disk_entry.get("version")
+                            )
+                            if disk_tomb or (ver is not None and disk_ver is not None and disk_ver > ver):
+                                continue
+                        client_store._mutate_entry(
+                            entries, c_uid, active=is_act, version=ver, email=em, service=svc
                         )
-                        disk_ver = (
-                            disk_svc.get("version")
-                            if isinstance(disk_svc, dict)
-                            else disk_entry.get("version")
-                        )
-                        if disk_tomb or (ver is not None and disk_ver is not None and disk_ver > ver):
-                            continue
-                    client_store._mutate_entry(
-                        entries, c_uid, active=is_act, version=ver, email=em, service=svc
-                    )
-                if not client_store.save_client_entries(entries):
-                    raise RuntimeError("save_client_entries returned False")
+                    if not client_store.save_client_entries(entries):
+                        raise RuntimeError("save_client_entries returned False")
             except Exception as exc:
                 persist_error = exc
-            finally:
-                if lock_fd is not None:
-                    client_store._release_lock(lock_fd)
 
             if persist_error is not None:
                 logger.error("Batch client_store persist failed: %s", persist_error)
@@ -2860,7 +2838,10 @@ def _inventory_entry_version(
                         break
             if isinstance(svc_meta, dict):
                 raw_ver = svc_meta.get("version")
-        elif _entry_legacy_fallback_service(stored_entry) == eff_service:
+        elif (
+            stored_entry.get("service")
+            and client_store.canonicalize_service(str(stored_entry.get("service"))) == eff_service
+        ):
             raw_ver = stored_entry.get("version")
     else:
         raw_ver = stored_entry.get("version")
