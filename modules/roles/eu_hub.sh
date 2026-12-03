@@ -93,7 +93,8 @@ _eu_hub_change_relay_port() {
         log "✔ Порт транзитного моста изменён: ${cur_port} -> ${new_port} (Xray и UFW обновлены)."
         return 0
     fi
-    warn "Не удалось применить новую конфигурацию для порта ${new_port}."
+    set_state_val "relay_port" "$cur_port"
+    warn "Не удалось применить новую конфигурацию для порта ${new_port}; relay_port откатан обратно на ${cur_port}."
     return 1
 }
 

@@ -253,3 +253,41 @@ printf '8443\\n' | _eu_hub_change_relay_port
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     lines = actions_log.read_text(encoding="utf-8").splitlines()
     assert lines == ["set_state_val:relay_port=8443", "apply_called"]
+
+
+@pytest.mark.skipif(not _posix_bash_available(), reason="POSIX bash required")
+def test_eu_hub_change_relay_port_rolls_back_state_on_apply_failure(tmp_path: Path) -> None:
+    actions_log = tmp_path / "actions.log"
+    warn_log = tmp_path / "warn.log"
+    script = f"""
+set -euo pipefail
+source "{EU_HUB_SH}"
+BOLD="" CYAN="" YELLOW="" NC="" DIM=""
+log() {{ :; }}
+warn() {{ echo "$*" >> "{warn_log}"; }}
+get_state_val() {{
+    if [[ "$1" == "relay_port" ]]; then
+        echo "443"
+    else
+        echo "${{2:-}}"
+    fi
+}}
+is_ssh_port() {{ [[ "$1" == "22" ]]; }}
+set_state_val() {{ echo "set_state_val:$1=$2" >> "{actions_log}"; }}
+apply_v2_hub_configuration() {{ echo "apply_failed" >> "{actions_log}"; return 1; }}
+
+if printf '8443\\n' | _eu_hub_change_relay_port; then
+    echo "UNEXPECTED_SUCCESS"
+    exit 1
+fi
+"""
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    lines = actions_log.read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        "set_state_val:relay_port=8443",
+        "apply_failed",
+        "set_state_val:relay_port=443",
+    ]
+    warns = warn_log.read_text(encoding="utf-8")
+    assert "443" in warns and "8443" in warns
