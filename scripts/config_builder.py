@@ -903,7 +903,13 @@ def main():
         if not is_valid_uuid(t_uuid):
             t_uuid = str(uuid_lib.uuid4())
             resolved_tunnel_uuid = t_uuid
-        relay_port = int(state.get("relay_port") or 443)
+        raw_rp = state.get("relay_port")
+        try:
+            relay_port = 443 if isinstance(raw_rp, bool) else int(str(raw_rp).strip())
+        except (ValueError, TypeError):
+            relay_port = 443
+        if not (1 <= relay_port <= 65535):
+            relay_port = 443
 
         in_clients_map = {}
 

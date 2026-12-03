@@ -684,6 +684,13 @@ heal_node_firewall_and_stealth() {
                 warn "Фаервол UFW: устранена уязвимость — удалён публичный доступ к порту ${wl_port} (${mode})."
             fi
         fi
+        if [[ "$mode" == "eu_hub" && "$wl_port" != "443" ]] && ! is_ssh_port "443"; then
+            if ufw status 2>/dev/null | grep -E "(^|[[:space:]])443(/tcp)?[[:space:]]+ALLOW[[:space:]]+(Anywhere|0\.0\.0\.0/0|::/0)" -q; then
+                ufw delete allow "443/tcp" >/dev/null 2>&1 || true
+                ufw delete allow "443" >/dev/null 2>&1 || true
+                warn "Фаервол UFW: удалён публичный доступ к прежнему порту 443 (${mode})."
+            fi
+        fi
 
         local allowed_ips=()
         local ip_cand
@@ -734,8 +741,9 @@ for ip in seen:
     print(ip)
 ' "$links_file" "$mode" 2>/dev/null || true)
 
-        # Отзыв устаревших правил UFW этого типа, которых больше нет в белом списке
+        # Отзыв устаревших правил UFW этого типа (другой порт или IP больше нет в белом списке)
         local stale_nums=()
+        local stale_ports=()
         local rule_line r_n r_body
         while IFS= read -r rule_line; do
             [[ -z "$rule_line" ]] && continue
@@ -744,13 +752,17 @@ for ip in seen:
                 r_body="${BASH_REMATCH[2]}"
                 if echo "$r_body" | grep -Fq "$wl_comment"; then
                     local keep=0 a_ip
-                    for a_ip in "${allowed_ips[@]}"; do
-                        local a_ip_re="${a_ip//./\\.}"
-                        if echo "$r_body" | grep -Eq "(^|[[:space:]])${a_ip_re}(/32)?([[:space:]]|$)"; then
-                            keep=1
-                            break
-                        fi
-                    done
+                    if echo "$r_body" | grep -Eq "^${wl_port}(/tcp)?([[:space:]]|$)"; then
+                        for a_ip in "${allowed_ips[@]}"; do
+                            local a_ip_re="${a_ip//./\\.}"
+                            if echo "$r_body" | grep -Eq "(^|[[:space:]])${a_ip_re}(/32)?([[:space:]]|$)"; then
+                                keep=1
+                                break
+                            fi
+                        done
+                    elif [[ "$r_body" =~ ^([0-9]+)(/tcp)?([[:space:]]|$) ]]; then
+                        stale_ports+=("${BASH_REMATCH[1]}")
+                    fi
                     [[ "$keep" -eq 0 ]] && stale_nums+=("$r_n")
                 fi
             fi
@@ -763,11 +775,23 @@ for ip in seen:
             done
         fi
 
+        if [[ ${#stale_ports[@]} -gt 0 ]]; then
+            local sp
+            for sp in $(printf "%s\n" "${stale_ports[@]}" | sort -u); do
+                if [[ -n "$sp" && "$sp" != "$wl_port" ]] && ! is_ssh_port "$sp"; then
+                    if ufw status 2>/dev/null | grep -E "(^|[[:space:]])${sp}(/tcp)?[[:space:]]+ALLOW[[:space:]]+(Anywhere|0\.0\.0\.0/0|::/0)" -q; then
+                        ufw delete allow "${sp}/tcp" >/dev/null 2>&1 || true
+                        ufw delete allow "${sp}" >/dev/null 2>&1 || true
+                    fi
+                fi
+            done
+        fi
+
         local aip aip_re
         for aip in "${allowed_ips[@]}"; do
             if validate_ipv4 "$aip" || validate_ip "$aip"; then
                 aip_re="${aip//./\\.}"
-                if ! ufw status 2>/dev/null | grep -E "(^|[[:space:]])${aip_re}(/32)?([[:space:]]|$)" | grep -q "$wl_port"; then
+                if ! ufw status 2>/dev/null | grep -E "(^|[[:space:]])${aip_re}(/32)?([[:space:]]|$)" | grep -Eq "(^|[[:space:]])${wl_port}(/tcp)?([[:space:]]|$)"; then
                     ufw allow from "$aip" to any port "$wl_port" proto tcp comment "$wl_comment" >/dev/null 2>&1 || true
                 fi
             fi
@@ -836,7 +860,9 @@ if missing:
     elif [[ "$role" == "eu_hub" ]]; then
         local bridge_port
         bridge_port="$(get_state_val "relay_port" "443")"
-        [[ "$bridge_port" =~ ^[0-9]+$ ]] || bridge_port="443"
+        if ! [[ "$bridge_port" =~ ^[0-9]+$ ]] || (( bridge_port < 1 || bridge_port > 65535 )); then
+            bridge_port="443"
+        fi
         _ufw_sync_whitelist_port "$bridge_port" "just1knode eu_hub bridge" "eu_hub"
     elif [[ "$role" == "exit_node" ]]; then
         _ufw_sync_whitelist_port "443" "just1knode exit ingress" "exit_node"
