@@ -501,7 +501,7 @@ def test_ru_hub_bridge_xhttp_fp_and_dedup_invariants(tmp_path: Path) -> None:
     assert bi_ob["settings"]["vnext"][0]["users"][0]["flow"] == "xtls-rprx-vision"
 
     # Observatory probe interval and subjectSelector
-    assert cfg["observatory"]["probeInterval"] == "180s"
+    assert cfg["observatory"]["probeInterval"] == "120s"
     assert sorted(cfg["observatory"]["subjectSelector"]) == ["bridge-std-de1", "bridge-std-de2"]
 
 
