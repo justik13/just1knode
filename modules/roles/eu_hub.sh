@@ -12,10 +12,34 @@ _eu_hub_get_relay_port() {
     echo "$rp"
 }
 
+_eu_hub_get_bridge_transport() {
+    local tr=""
+    tr="$(get_state_val "bridge_transport" "vision" 2>/dev/null || echo "vision")"
+    tr="${tr,,}"
+    if [[ "$tr" != "xhttp" ]]; then
+        tr="vision"
+    fi
+    echo "$tr"
+}
+
+_eu_hub_get_bridge_fp() {
+    local fp=""
+    fp="$(get_state_val "bridge_fp" "hellochrome_155" 2>/dev/null || echo "hellochrome_155")"
+    fp="${fp,,}"
+    case "$fp" in
+        hellochrome_155|chrome|firefox) ;;
+        *) fp="hellochrome_155" ;;
+    esac
+    echo "$fp"
+}
+
 _eu_hub_show_ru_whitelist() {
     clear
-    local relay_port my_ip domain t_uuid
+    local relay_port my_ip domain t_uuid cur_tr cur_fp cur_xp
     relay_port="$(_eu_hub_get_relay_port)"
+    cur_tr="$(_eu_hub_get_bridge_transport)"
+    cur_fp="$(_eu_hub_get_bridge_fp)"
+    cur_xp="$(get_state_val "bridge_xhttp_path" "" 2>/dev/null || echo "")"
     title "ДОСТУП ОТ РУ ХАБОВ (UFW ${relay_port}, СИНХРОНИЗАЦИЯ БОТА)"
     my_ip="$(get_public_ipv4 2>/dev/null || echo "-")"
     domain="$(get_state_val "domain" "-")"
@@ -25,6 +49,11 @@ _eu_hub_show_ru_whitelist() {
     echo -e "    IP:          ${CYAN}${my_ip}${NC}"
     echo -e "    Порт:        ${CYAN}${relay_port}${NC}"
     echo -e "    SNI (FQDN):  ${CYAN}${domain}${NC}"
+    echo -e "    Транспорт:   ${CYAN}${cur_tr}${NC}"
+    if [[ "$cur_tr" == "xhttp" ]]; then
+        echo -e "    XHTTP Path:  ${CYAN}${cur_xp:-авто-генерация}${NC}"
+    fi
+    echo -e "    uTLS FP:     ${CYAN}${cur_fp}${NC}"
     echo -e "    Bridge UUID: ${YELLOW}${t_uuid}${NC}\n"
 
     echo -e "  ${BOLD}Разрешённые IP РУ ХАБов (синхронизированы ботом в links.json):${NC}"
@@ -98,6 +127,86 @@ _eu_hub_change_relay_port() {
     return 1
 }
 
+_eu_hub_toggle_bridge_transport() {
+    local cur_tr="" next_tr="" cur_path="" gen_path="" confirm_tr=""
+    cur_tr="$(_eu_hub_get_bridge_transport)"
+    if [[ "$cur_tr" == "xhttp" ]]; then
+        next_tr="vision"
+    else
+        next_tr="xhttp"
+    fi
+
+    echo ""
+    echo -e "  Текущий транспорт моста: ${CYAN}${cur_tr}${NC}"
+    echo -e "  Переключение на:         ${CYAN}${next_tr}${NC}"
+    echo -e "  ${YELLOW}Внимание:${NC} до синхронизации с РУ ХАБами (до ~60 сек) мост через этот узел будет недоступен."
+    read -rp "Продолжить переключение транспорта моста? [y/N]: " confirm_tr || true
+    if [[ ! "$confirm_tr" =~ ^[Yy]$ ]]; then
+        warn "Переключение транспорта моста отменено."
+        return 0
+    fi
+    if [[ "$next_tr" == "xhttp" ]]; then
+        cur_path="$(get_state_val "bridge_xhttp_path" "" 2>/dev/null || echo "")"
+        if [[ -z "$cur_path" || "$cur_path" == "-" ]]; then
+            gen_path="$(python3 -c 'import secrets; print("/assets_" + secrets.token_hex(4))' 2>/dev/null || echo "")"
+            if [[ -z "$gen_path" ]]; then
+                warn "Не удалось сгенерировать путь для XHTTP."
+                return 1
+            fi
+            set_state_val "bridge_xhttp_path" "$gen_path"
+        fi
+    fi
+
+    set_state_val "bridge_transport" "$next_tr"
+    if apply_v2_hub_configuration; then
+        log "✔ Транспорт моста переключён: ${cur_tr} -> ${next_tr}."
+        return 0
+    fi
+    set_state_val "bridge_transport" "$cur_tr"
+    if [[ -n "$gen_path" ]]; then
+        set_state_val "bridge_xhttp_path" ""
+    fi
+    warn "Не удалось применить транспорт ${next_tr}; bridge_transport откатан обратно на ${cur_tr}."
+    return 1
+}
+
+_eu_hub_change_bridge_fp() {
+    local cur_fp="" fp_choice="" next_fp=""
+    cur_fp="$(_eu_hub_get_bridge_fp)"
+    echo ""
+    echo -e "  Текущий uTLS отпечаток моста: ${CYAN}${cur_fp}${NC}"
+    echo -e "  ${BOLD}[1]${NC} hellochrome_155"
+    echo -e "  ${BOLD}[2]${NC} chrome"
+    echo -e "  ${BOLD}[3]${NC} firefox"
+    echo -e "  ${BOLD}[0]${NC} Отмена"
+    read -rp "Выберите отпечаток [0-3]: " fp_choice || true
+    case "$fp_choice" in
+        1) next_fp="hellochrome_155" ;;
+        2) next_fp="chrome" ;;
+        3) next_fp="firefox" ;;
+        0|"")
+            warn "Смена uTLS отпечатка отменена."
+            return 0
+            ;;
+        *)
+            warn "Некорректный выбор отпечатка."
+            return 1
+            ;;
+    esac
+    if [[ "$next_fp" == "$cur_fp" ]]; then
+        log "uTLS отпечаток уже равен ${cur_fp}."
+        return 0
+    fi
+    set_state_val "bridge_fp" "$next_fp"
+    if apply_v2_hub_configuration; then
+        log "✔ uTLS отпечаток моста изменён: ${cur_fp} -> ${next_fp}."
+        return 0
+    fi
+    set_state_val "bridge_fp" "$cur_fp"
+    warn "Не удалось применить uTLS отпечаток ${next_fp}; bridge_fp откатан обратно на ${cur_fp}."
+    return 1
+}
+
 _eu_hub_manage_exits() {
     while true; do
         clear
@@ -150,9 +259,11 @@ eu_hub_menu() {
     init_state_dir
     while true; do
         clear
-        local domain relay_port counts exits_cnt ru_cnt mod_cnt
+        local domain relay_port bridge_transport bridge_fp counts exits_cnt ru_cnt mod_cnt
         domain="$(get_state_val "domain" "-")"
         relay_port="$(_eu_hub_get_relay_port)"
+        bridge_transport="$(_eu_hub_get_bridge_transport)"
+        bridge_fp="$(_eu_hub_get_bridge_fp)"
         counts="$(python3 - "${LINKS_FILE:-${STATE_DIR:-/etc/just1knode}/links.json}" <<'PYEOF' 2>/dev/null || echo "0|0"
 import json, sys
 try:
@@ -186,12 +297,15 @@ PYEOF
         echo -e "${BOLD}  🌍 УПРАВЛЕНИЕ РОЛЬЮ: ЗАРУБЕЖНЫЙ ХАБ (ТРАНЗИТНЫЙ МОСТ)${NC}"
         echo -e "${BOLD}${BLUE}═════════════════════════════════════════════════════════════${NC}"
         echo -e "  Домен (SNI):   ${CYAN}${domain}${NC}   |   Порт: ${CYAN}${relay_port} (TLS без freedom)${NC}"
+        echo -e "  Транспорт:     ${CYAN}${bridge_transport}${NC}   |   uTLS: ${CYAN}${bridge_fp}${NC}"
         echo -e "  РУ ХАБы (UFW): ${CYAN}${ru_cnt}${NC}      |   Выходные НОДЫ: ${CYAN}${exits_cnt}${NC}\n"
 
         echo -e "  ${BOLD}[1]${NC} Доступ от РУ ХАБов (Белый список UFW + данные подключения)"
         echo -e "  ${BOLD}[2]${NC} Связи с Выходными НОДАми (${exits_cnt} шт.)"
         echo -e "  ${BOLD}[3]${NC} Переприменить конфигурацию моста, SSL и UFW"
         echo -e "  ${BOLD}[4]${NC} Изменить порт моста (сейчас: ${relay_port})"
+        echo -e "  ${BOLD}[5]${NC} Переключить транспорт моста (сейчас: ${bridge_transport})"
+        echo -e "  ${BOLD}[6]${NC} Изменить uTLS отпечаток моста (сейчас: ${bridge_fp})"
         echo -e "  ${BOLD}[B]${NC} Сменить роль$([[ "${mod_cnt:-0}" -gt 0 ]] && echo " ${DIM:-}(сначала удалите модули)${NC}" || true)"
         echo -e "  ${BOLD}[0]${NC} Назад в главное меню"
         echo ""
@@ -203,6 +317,8 @@ PYEOF
             2) _eu_hub_manage_exits ;;
             3) apply_v2_hub_configuration || true; read -rp "Нажмите Enter..." || true ;;
             4) _eu_hub_change_relay_port || true; read -rp "Нажмите Enter..." || true ;;
+            5) _eu_hub_toggle_bridge_transport || true; read -rp "Нажмите Enter..." || true ;;
+            6) _eu_hub_change_bridge_fp || true; read -rp "Нажмите Enter..." || true ;;
             b|B)
                 if change_role_guarded; then
                     return 0

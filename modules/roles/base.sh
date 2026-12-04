@@ -165,9 +165,28 @@ deploy_v2_fallback80_nginx() {
         rm -f "${nginx_dir}/sites-enabled/default" 2>/dev/null || true
     fi
 
-    cat > "$avail" <<'EOF'
+    local h2_listen="    listen 127.0.0.1:81 http2 default_server;"
+    if command -v nginx >/dev/null 2>&1; then
+        local ngx_ver=""
+        ngx_ver="$(nginx -v 2>&1 | sed -nE 's/.*nginx\/([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1 || true)"
+        if [[ -n "$ngx_ver" ]] && python3 -c 'import sys; p=[int(x) for x in sys.argv[1].split(".")]; sys.exit(0 if tuple(p[:3]) >= (1, 25, 1) else 1)' "$ngx_ver" 2>/dev/null; then
+            h2_listen=$'    listen 127.0.0.1:81 default_server;\n    http2 on;'
+        fi
+    fi
+
+    cat > "$avail" <<EOF
 server {
     listen 127.0.0.1:80 default_server;
+    server_name _;
+    server_tokens off;
+
+    location / {
+        return 404 "Not Found\n";
+    }
+}
+
+server {
+${h2_listen}
     server_name _;
     server_tokens off;
 
@@ -680,6 +699,8 @@ select_role_wizard() {
         ru_hub_menu
     elif [[ "$new_role" == "eu_hub" ]]; then
         set_state_val "relay_port" "443"
+        set_state_val "bridge_transport" "vision"
+        set_state_val "bridge_fp" "hellochrome_155"
         if ! apply_v2_hub_configuration; then
             warn "Ошибка активации Зарубежного ХАБа."
             return 1

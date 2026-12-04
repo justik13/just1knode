@@ -1758,6 +1758,40 @@ def _parse_relay_port(raw_val: Any) -> int:
     return port if 1 <= port <= 65535 else 443
 
 
+def _parse_bridge_transport(raw_val: Any) -> str:
+    """Parse and validate EU hub bridge_transport ('vision' or 'xhttp')."""
+    s = str(raw_val or "").strip().lower()
+    return s if s in ("vision", "xhttp") else "vision"
+
+
+def _parse_bridge_fp(raw_val: Any) -> str:
+    """Parse and validate EU hub bridge_fp ('hellochrome_155', 'chrome', or 'firefox')."""
+    s = str(raw_val or "").strip().lower()
+    return s if s in ("hellochrome_155", "chrome", "firefox") else "hellochrome_155"
+
+
+def _parse_bridge_xhttp_path(raw_val: Any) -> str:
+    """Parse and validate EU hub bridge_xhttp_path, returning '' when invalid."""
+    if not isinstance(raw_val, str):
+        return ""
+    clean = raw_val.strip().rstrip("/")
+    if (
+        len(clean) < 3
+        or len(clean) > 128
+        or not clean.startswith("/")
+        or ".." in clean
+        or "//" in clean
+        or any(ch.isspace() for ch in clean)
+        or clean in ("/.", "/sub", "/std", "/none")
+        or "/./" in clean
+        or clean.endswith("/.")
+        or clean.startswith(("/sub/", "/std/"))
+        or not re.fullmatch(r"^/[A-Za-z0-9._/~-]+$", clean)
+    ):
+        return ""
+    return clean
+
+
 def _build_node_status_payload(
     *,
     is_running: bool = True,
@@ -1785,6 +1819,9 @@ def _build_node_status_payload(
         "country_code": str(node_meta.get("country_code") or ""),
         "domain": domain_str,
         "relay_port": _parse_relay_port(node_meta.get("relay_port")),
+        "bridge_transport": _parse_bridge_transport(node_meta.get("bridge_transport")),
+        "bridge_xhttp_path": _parse_bridge_xhttp_path(node_meta.get("bridge_xhttp_path")),
+        "bridge_fp": _parse_bridge_fp(node_meta.get("bridge_fp")),
         "cdn_domain": get_cdn_domain(),
         "cdn_domains": get_cdn_domains(),
         "sub_path_prefix": get_sub_path_prefix(),

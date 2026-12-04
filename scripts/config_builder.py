@@ -89,6 +89,26 @@ def is_valid_nginx_path(val):
     return bool(val.rstrip("/"))
 
 
+_VALID_BRIDGE_TRANSPORTS = frozenset({"vision", "xhttp"})
+_VALID_BRIDGE_FPS = frozenset({"hellochrome_155", "chrome", "firefox"})
+_DEFAULT_BRIDGE_XHTTP_XMUX = {
+    "maxConcurrency": "16-32",
+    "maxConnections": 0,
+    "hMaxRequestTimes": "600-900",
+    "hMaxReusableSecs": "1800-3000",
+}
+
+
+def normalize_bridge_transport(val):
+    s = str(val or "").strip().lower()
+    return s if s in _VALID_BRIDGE_TRANSPORTS else "vision"
+
+
+def normalize_bridge_fp(val):
+    s = str(val or "").strip().lower()
+    return s if s in _VALID_BRIDGE_FPS else "hellochrome_155"
+
+
 def is_valid_secret_base_path(val):
     if not is_valid_nginx_path(val):
         return False
@@ -98,6 +118,15 @@ def is_valid_secret_base_path(val):
     if clean in ("/.", "/sub", "/std", "/none") or "/./" in clean or clean.endswith("/."):
         return False
     return not clean.startswith(("/sub/", "/std/"))
+
+
+def normalize_bridge_xhttp_path(val):
+    if not isinstance(val, str):
+        return ""
+    clean = val.strip().rstrip("/")
+    if len(clean) > 128 or not is_valid_secret_base_path(clean):
+        return ""
+    return clean
 
 
 def main():
@@ -250,7 +279,7 @@ def main():
         key = os.path.join(xray_tls_dir, "privkey.pem")
         return pem, key
 
-    def build_tls_settings(c_file, k_file, target_dom=None):
+    def build_tls_settings(c_file, k_file, target_dom=None, alpn=None):
         certificates = [{"certificateFile": c_file, "keyFile": k_file}]
         if target_dom and target_dom != domain:
             dc, dk = cert_pair(domain)
@@ -259,7 +288,7 @@ def main():
         return {
             "rejectUnknownSni": False,
             "minVersion": "1.2",
-            "alpn": ["http/1.1"],
+            "alpn": list(alpn) if alpn else ["http/1.1"],
             "certificates": certificates,
         }
 
@@ -306,25 +335,60 @@ def main():
         ip = str(peer.get("ip") or "").strip()
         uid = str(peer.get("uuid") or "").strip()
         sni = str(peer.get("sni") or "").strip()
-        port = int(peer.get("port") or 443)
-        if not is_valid_ipv4(ip) or not is_valid_uuid(uid) or not is_valid_fqdn(sni):
+        try:
+            port = int(peer.get("port") or 443)
+        except (TypeError, ValueError):
+            port = 443
+        if not is_valid_ipv4(ip) or not is_valid_uuid(uid) or not is_valid_fqdn(sni) or not (1 <= port <= 65535):
             return None
         user_cfg = {
             "id": uid,
             "encryption": "none",
         }
+        transport = normalize_bridge_transport(peer.get("transport")) if use_utls else "vision"
         tls_cfg = {
             "serverName": sni,
             "allowInsecure": False,
-            "alpn": ["http/1.1"],
+            "alpn": ["h2", "http/1.1"] if use_utls else ["http/1.1"],
         }
-        if flow:
-            user_cfg["flow"] = flow
         if use_utls:
-            tls_cfg["fingerprint"] = "hellochrome_155"
+            tls_cfg["fingerprint"] = normalize_bridge_fp(peer.get("fp") or peer.get("bridge_fp"))
         else:
             tls_cfg["fingerprint"] = "unsafe"
-        ob = {
+
+        sockopt_cfg = {
+            "tcpKeepAliveIdle": 60,
+            "tcpKeepAliveInterval": 15,
+        }
+        if transport == "xhttp":
+            xhttp_path = normalize_bridge_xhttp_path(peer.get("xhttp_path") or peer.get("path") or "")
+            if not xhttp_path:
+                return None
+            stream_settings = {
+                "network": "xhttp",
+                "security": "tls",
+                "tlsSettings": tls_cfg,
+                "xhttpSettings": {
+                    "host": sni,
+                    "path": xhttp_path,
+                    "mode": "stream-one",
+                    "extra": {
+                        "xmux": dict(_DEFAULT_BRIDGE_XHTTP_XMUX),
+                    },
+                },
+                "sockopt": sockopt_cfg,
+            }
+        else:
+            if flow:
+                user_cfg["flow"] = flow
+            stream_settings = {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": tls_cfg,
+                "sockopt": sockopt_cfg,
+            }
+
+        return {
             "tag": ob_tag,
             "protocol": "vless",
             "settings": {
@@ -334,17 +398,8 @@ def main():
                     "users": [user_cfg],
                 }]
             },
-            "streamSettings": {
-                "network": "tcp",
-                "security": "tls",
-                "tlsSettings": tls_cfg,
-                "sockopt": {
-                    "tcpKeepAliveIdle": 60,
-                    "tcpKeepAliveInterval": 15,
-                },
-            },
+            "streamSettings": stream_settings,
         }
-        return ob
 
     def antiabuse_rules():
         return [
@@ -379,6 +434,7 @@ def main():
     nginx_needed = False
     fallback80_needed = False
     resolved_tunnel_uuid = ""
+    resolved_bridge_xhttp_path = ""
 
     api_rule = {"type": "field", "inboundTag": ["just1k-wl-api-grpc"], "outboundTag": "api"}
 
@@ -535,8 +591,26 @@ def main():
             "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4", "mark": 255}},
         })
 
+        def _bridge_conn_signature(peer):
+            try:
+                p_port = int(peer.get("port") or 443)
+            except (TypeError, ValueError):
+                p_port = 443
+            tr = normalize_bridge_transport(peer.get("transport"))
+            xp = normalize_bridge_xhttp_path(peer.get("xhttp_path") or peer.get("path") or "") if tr == "xhttp" else ""
+            return (
+                str(peer.get("ip") or "").strip(),
+                p_port,
+                str(peer.get("sni") or "").strip().lower(),
+                str(peer.get("uuid") or "").strip().lower(),
+                tr,
+                xp,
+                normalize_bridge_fp(peer.get("fp") or peer.get("bridge_fp")),
+            )
+
         # Outbounds для Стандарта (std_bridges)
         std_outbounds = {}
+        std_sig_to_tag = {}
         std_tags_by_loc = {}
         std_default_by_loc = {}
         std_all_tags = []
@@ -553,6 +627,7 @@ def main():
             if ob is None:
                 continue
             std_outbounds[p_code] = ob_tag
+            std_sig_to_tag[_bridge_conn_signature(p)] = ob_tag
             std_tags_by_loc.setdefault(loc_key, []).append(ob_tag)
             std_all_tags.append(ob_tag)
             cfg["outbounds"].append(ob)
@@ -561,7 +636,7 @@ def main():
             if not std_default_tag or p.get("is_default"):
                 std_default_tag = ob_tag
 
-        # Outbounds для БИ (bi_bridges)
+        # Outbounds для БИ (bi_bridges) — переиспользуем идентичные std-мосты без дублирования пулов и observatory
         bi_outbounds = {}
         bi_tags_by_loc = {}
         bi_default_by_loc = {}
@@ -572,16 +647,24 @@ def main():
                 continue
             p_code = clean_code(p.get("code"), f"hub{idx+1}")
             loc_key = clean_code(p.get("location_code") or p.get("code"), p_code)
-            ob_tag = f"bridge-bi-{p_code}"
             if p_code in bi_outbounds:
                 continue
-            ob = build_bridge_outbound(ob_tag, p)
-            if ob is None:
-                continue
+            sig = _bridge_conn_signature(p)
+            reused_tag = std_sig_to_tag.get(sig)
+            if reused_tag:
+                ob_tag = reused_tag
+            else:
+                ob_tag = f"bridge-bi-{p_code}"
+                ob = build_bridge_outbound(ob_tag, p)
+                if ob is None:
+                    continue
+                cfg["outbounds"].append(ob)
             bi_outbounds[p_code] = ob_tag
-            bi_tags_by_loc.setdefault(loc_key, []).append(ob_tag)
-            bi_all_tags.append(ob_tag)
-            cfg["outbounds"].append(ob)
+            loc_tags = bi_tags_by_loc.setdefault(loc_key, [])
+            if ob_tag not in loc_tags:
+                loc_tags.append(ob_tag)
+            if ob_tag not in bi_all_tags:
+                bi_all_tags.append(ob_tag)
             if p.get("is_default") and loc_key not in bi_default_by_loc:
                 bi_default_by_loc[loc_key] = ob_tag
             if not bi_default_tag or p.get("is_default"):
@@ -710,7 +793,7 @@ def main():
             cfg["observatory"] = {
                 "subjectSelector": sorted(observed_tags),
                 "probeURL": "https://www.google.com/generate_204",
-                "probeInterval": "60s",
+                "probeInterval": "120s",
                 "enableConcurrency": False,
             }
 
@@ -898,7 +981,18 @@ def main():
 
     elif role == "eu_hub":
         c_file, k_file = cert_pair(domain)
-        fallback80_needed = True
+        bridge_transport = normalize_bridge_transport(state.get("bridge_transport"))
+        bridge_xhttp_path = ""
+        if bridge_transport == "xhttp":
+            norm_bxp = normalize_bridge_xhttp_path(state.get("bridge_xhttp_path") or "")
+            if norm_bxp:
+                bridge_xhttp_path = norm_bxp
+                if norm_bxp != str(state.get("bridge_xhttp_path") or ""):
+                    resolved_bridge_xhttp_path = bridge_xhttp_path
+            else:
+                bridge_xhttp_path = f"/assets_{secrets.token_hex(4)}"
+                resolved_bridge_xhttp_path = bridge_xhttp_path
+        fallback80_needed = bridge_transport != "xhttp"
         t_uuid = str(state.get("tunnel_uuid") or "").strip()
         if not is_valid_uuid(t_uuid):
             t_uuid = str(uuid_lib.uuid4())
@@ -917,7 +1011,10 @@ def main():
             if not is_valid_uuid(uid):
                 return
             if uid not in in_clients_map or override:
-                in_clients_map[uid] = {"id": uid, "email": email, "flow": "xtls-rprx-vision"}
+                client_entry = {"id": uid, "email": email}
+                if bridge_transport != "xhttp":
+                    client_entry["flow"] = "xtls-rprx-vision"
+                in_clients_map[uid] = client_entry
 
         # Strict v2: eu_hub ingress accepts ONLY per-exit deterministic route UUIDs
         for item in (links.get("routes") or []):
@@ -925,21 +1022,43 @@ def main():
                 em = str(item.get("route_user") or f"ingress-{clean_code(item.get('code'), 'rt')}@just1k")
                 add_hub_client(str(item["ingress_uuid"]).strip(), em, override=bool(item.get("route_user")))
 
+        eu_tls_settings = build_tls_settings(c_file, k_file, domain, alpn=["h2", "http/1.1"])
+        if bridge_transport == "xhttp":
+            eu_inbound_settings = {
+                "clients": list(in_clients_map.values()),
+                "decryption": "none",
+            }
+            eu_stream_settings = {
+                "network": "xhttp",
+                "security": "tls",
+                "tlsSettings": eu_tls_settings,
+                "xhttpSettings": {
+                    "mode": "stream-one",
+                    "path": bridge_xhttp_path,
+                },
+            }
+        else:
+            eu_inbound_settings = {
+                "clients": list(in_clients_map.values()),
+                "decryption": "none",
+                "fallbacks": [
+                    {"alpn": "h2", "dest": "127.0.0.1:81"},
+                    {"dest": "127.0.0.1:80"},
+                ],
+            }
+            eu_stream_settings = {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": eu_tls_settings,
+            }
+
         cfg["inbounds"].append({
             "tag": "inbound-tls",
             "listen": "0.0.0.0",
             "port": relay_port,
             "protocol": "vless",
-            "settings": {
-                "clients": list(in_clients_map.values()),
-                "decryption": "none",
-                "fallbacks": [{"dest": "127.0.0.1:80"}],
-            },
-            "streamSettings": {
-                "network": "tcp",
-                "security": "tls",
-                "tlsSettings": build_tls_settings(c_file, k_file, domain),
-            },
+            "settings": eu_inbound_settings,
+            "streamSettings": eu_stream_settings,
             "sniffing": {"enabled": False},
         })
 
@@ -1074,6 +1193,7 @@ def main():
         "fallback80_needed": fallback80_needed,
         "secret_base_path": secret_base,
         "tunnel_uuid": resolved_tunnel_uuid,
+        "bridge_xhttp_path": resolved_bridge_xhttp_path,
     }))
 
 
