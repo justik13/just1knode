@@ -680,6 +680,8 @@ select_role_wizard() {
         ru_hub_menu
     elif [[ "$new_role" == "eu_hub" ]]; then
         set_state_val "relay_port" "443"
+        set_state_val "bridge_transport" "vision"
+        set_state_val "bridge_fp" "hellochrome_155"
         if ! apply_v2_hub_configuration; then
             warn "Ошибка активации Зарубежного ХАБа."
             return 1

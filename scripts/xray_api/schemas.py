@@ -129,6 +129,22 @@ class InventoryRequest(BaseModel):
     )
 
 
+def validate_secret_path_strict(value: Any, *, field_name: str = "path", max_len: int = 256) -> str:
+    cleaned = str(value or "").strip().rstrip("/")
+    validated = _validate_nginx_path_strict(cleaned)
+    if (
+        len(validated) < 3
+        or len(validated) > max_len
+        or "//" in validated
+        or validated in ("/.", "/sub", "/std", "/none")
+        or "/./" in validated
+        or validated.endswith("/.")
+        or validated.startswith(("/sub/", "/std/"))
+    ):
+        raise ValueError(f"Invalid {field_name}: {value!r}")
+    return validated
+
+
 class BridgeSpec(BaseModel):
     id: Optional[str] = Field(default=None, max_length=64)
     tag: Optional[str] = Field(default=None, max_length=64)
@@ -141,6 +157,9 @@ class BridgeSpec(BaseModel):
     uuid: str
     is_default: bool = False
     route_user: Optional[str] = None
+    transport: Optional[Literal["vision", "xhttp"]] = None
+    xhttp_path: Optional[str] = Field(default=None, max_length=128)
+    fp: Optional[Literal["hellochrome_155", "chrome", "firefox"]] = None
 
     @model_validator(mode="after")
     def validate_bridge(self) -> "BridgeSpec":
@@ -150,6 +169,12 @@ class BridgeSpec(BaseModel):
         self.code = self.code.strip().lower()
         if self.location_code is not None:
             self.location_code = self.location_code.strip().lower() or None
+        if self.xhttp_path is not None:
+            self.xhttp_path = validate_secret_path_strict(
+                self.xhttp_path, field_name="xhttp_path", max_len=128
+            )
+        if self.transport == "xhttp" and not self.xhttp_path:
+            raise ValueError("xhttp_path is required when bridge transport is 'xhttp'")
         return self
 
 
@@ -208,17 +233,7 @@ class NodeLinksSectionSpec(BaseModel):
         cleaned = value.strip().rstrip("/")
         if not cleaned:
             return None
-        validated = _validate_nginx_path_strict(cleaned)
-        if (
-            len(validated) < 3
-            or "//" in validated
-            or validated in ("/.", "/sub", "/std", "/none")
-            or "/./" in validated
-            or validated.endswith("/.")
-            or validated.startswith(("/sub/", "/std/"))
-        ):
-            raise ValueError(f"Invalid secret_base_path: {value!r}")
-        return validated
+        return validate_secret_path_strict(cleaned, field_name="secret_base_path")
 
     @field_validator("locations")
     @classmethod

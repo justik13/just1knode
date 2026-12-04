@@ -102,8 +102,8 @@ assemble_v2_hub_config() {
         return 1
     fi
 
-    local nginx_needed="false" fallback80_needed="false" resolved_secret="" resolved_tunnel_uuid=""
-    read -r nginx_needed fallback80_needed resolved_secret resolved_tunnel_uuid < <(python3 -c "
+    local nginx_needed="false" fallback80_needed="false" resolved_secret="" resolved_tunnel_uuid="" resolved_bridge_xhttp_path=""
+    read -r nginx_needed fallback80_needed resolved_secret resolved_tunnel_uuid resolved_bridge_xhttp_path < <(python3 -c "
 import json, sys
 with open(sys.argv[1], 'r', encoding='utf-8') as f:
     m = json.load(f)
@@ -112,8 +112,9 @@ print(
     'true' if m.get('fallback80_needed') else 'false',
     m.get('secret_base_path') or '-',
     m.get('tunnel_uuid') or '-',
+    m.get('bridge_xhttp_path') or '-',
 )
-" "$meta_tmp" 2>/dev/null || echo "false false - -")
+" "$meta_tmp" 2>/dev/null || echo "false false - - -")
     rm -f "$meta_tmp" 2>/dev/null || true
 
     if [[ -n "$resolved_secret" && "$resolved_secret" != "-" ]]; then
@@ -121,6 +122,9 @@ print(
     fi
     if [[ -n "$resolved_tunnel_uuid" && "$resolved_tunnel_uuid" != "-" ]]; then
         set_state_val "tunnel_uuid" "$resolved_tunnel_uuid" 2>/dev/null || true
+    fi
+    if [[ -n "$resolved_bridge_xhttp_path" && "$resolved_bridge_xhttp_path" != "-" ]]; then
+        set_state_val "bridge_xhttp_path" "$resolved_bridge_xhttp_path" 2>/dev/null || true
     fi
 
     ensure_xray_config_permissions "$tmp_xray"
