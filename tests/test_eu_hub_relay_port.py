@@ -18,6 +18,9 @@ from _xray_api_loader import load_xray_api_app
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_BUILDER = REPO_ROOT / "scripts" / "config_builder.py"
 COMMON_SH = REPO_ROOT / "lib" / "common.sh"
+STATE_SH = REPO_ROOT / "lib" / "state.sh"
+BUILDER_SH = REPO_ROOT / "lib" / "builder.sh"
+BASE_SH = REPO_ROOT / "modules" / "roles" / "base.sh"
 EU_HUB_SH = REPO_ROOT / "modules" / "roles" / "eu_hub.sh"
 
 
@@ -619,3 +622,280 @@ printf '3\\n' | _eu_hub_change_bridge_fp && exit 1 || true
     assert "set:bridge_xhttp_path=" in lines
     assert "set:bridge_fp=firefox" in lines
     assert "set:bridge_fp=hellochrome_155" in lines
+
+
+def test_node_links_update_request_real_pydantic_validation() -> None:
+    pytest.importorskip("pydantic")
+    import importlib.util
+    from pydantic import ValidationError
+
+    # Load under an isolated name so _xray_api_loader's sys.modules["schemas"] stub stays untouched
+    schemas_spec = importlib.util.spec_from_file_location(
+        "schemas_under_test_full", REPO_ROOT / "scripts" / "xray_api" / "schemas.py"
+    )
+    assert schemas_spec is not None and schemas_spec.loader is not None
+    schemas_mod = importlib.util.module_from_spec(schemas_spec)
+    schemas_spec.loader.exec_module(schemas_mod)
+    NodeLinksUpdateRequest = schemas_mod.NodeLinksUpdateRequest
+
+    req = NodeLinksUpdateRequest(
+        standard={
+            "bridges": [
+                {
+                    "code": "de1",
+                    "ip": "198.51.100.10",
+                    "port": 443,
+                    "sni": "eu1.example.net",
+                    "uuid": str(uuid.uuid4()),
+                    "transport": "vision",
+                    "xhttp_path": "",
+                    "fp": "hellochrome_155",
+                }
+            ]
+        },
+        bi={
+            "bridges": [
+                {
+                    "code": "de2",
+                    "ip": "198.51.100.11",
+                    "port": 8443,
+                    "sni": "eu2.example.net",
+                    "uuid": str(uuid.uuid4()),
+                    "transport": "xhttp",
+                    "xhttp_path": " /assets_abcd1234/ ",
+                    "fp": "chrome",
+                }
+            ]
+        },
+        probe_bridges=[
+            {
+                "code": "de2",
+                "ip": "198.51.100.11",
+                "port": 8443,
+                "sni": "eu2.example.net",
+                "uuid": str(uuid.uuid4()),
+                "transport": "xhttp",
+                "xhttp_path": "/assets_abcd1234",
+                "fp": "firefox",
+            }
+        ],
+    )
+    assert req.standard is not None
+    assert req.standard.bridges[0].xhttp_path is None
+    assert req.bi is not None
+    assert req.bi.bridges[0].xhttp_path == "/assets_abcd1234"
+    assert req.probe_bridges is not None
+    assert req.probe_bridges[0].fp == "firefox"
+
+    for bad_path in ("http://bad", "/sub/leak", "/../etc", "/x"):
+        with pytest.raises(ValidationError):
+            NodeLinksUpdateRequest(
+                bi={
+                    "bridges": [
+                        {
+                            "code": "de2",
+                            "ip": "198.51.100.11",
+                            "port": 443,
+                            "sni": "eu2.example.net",
+                            "uuid": str(uuid.uuid4()),
+                            "transport": "xhttp",
+                            "xhttp_path": bad_path,
+                        }
+                    ]
+                }
+            )
+
+
+@pytest.mark.skipif(not _posix_bash_available(), reason="POSIX bash required")
+def test_deploy_v2_fallback80_nginx_renders_h2_for_1_24_and_1_25_plus(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ngx_dir = tmp_path / "nginx"
+    (ngx_dir / "sites-available").mkdir(parents=True)
+    (ngx_dir / "sites-enabled").mkdir(parents=True)
+    (ngx_dir / "sites-available" / "default").write_text("server {}\n", encoding="utf-8")
+    (ngx_dir / "sites-enabled" / "default").symlink_to(ngx_dir / "sites-available" / "default")
+
+    fake_nginx = bin_dir / "nginx"
+    fake_nginx.write_text('#!/usr/bin/env bash\necho "nginx version: nginx/1.24.0" >&2\n', encoding="utf-8")
+    fake_nginx.chmod(0o755)
+
+    script = f"""
+set -euo pipefail
+export PATH="{bin_dir}:$PATH"
+export NGINX_CONF_DIR="{ngx_dir}"
+source "{BASE_SH}"
+install_nginx_if_missing() {{ :; }}
+deploy_v2_fallback80_nginx
+"""
+    proc1 = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert proc1.returncode == 0, f"stdout={proc1.stdout}\nstderr={proc1.stderr}"
+    conf_path = ngx_dir / "sites-available" / "just1k-fallback80.conf"
+    enabled_path = ngx_dir / "sites-enabled" / "just1k-fallback80.conf"
+    conf_124 = conf_path.read_text(encoding="utf-8")
+    assert "listen 127.0.0.1:80 default_server;" in conf_124
+    assert "listen 127.0.0.1:81 http2 default_server;" in conf_124
+    assert "http2 on;" not in conf_124
+    assert enabled_path.is_symlink()
+    assert not (ngx_dir / "sites-enabled" / "default").exists()
+    assert (ngx_dir / "sites-available" / "default.user.bak").exists()
+
+    fake_nginx.write_text('#!/usr/bin/env bash\necho "nginx version: nginx/1.26.2" >&2\n', encoding="utf-8")
+    fake_nginx.chmod(0o755)
+    proc2 = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert proc2.returncode == 0, f"stdout={proc2.stdout}\nstderr={proc2.stderr}"
+    conf_126 = conf_path.read_text(encoding="utf-8")
+    assert "listen 127.0.0.1:80 default_server;" in conf_126
+    assert "listen 127.0.0.1:81 default_server;" in conf_126
+    assert "http2 on;" in conf_126
+
+
+@pytest.mark.skipif(not _posix_bash_available(), reason="POSIX bash required")
+def test_assemble_v2_hub_config_persists_and_normalizes_bridge_xhttp_path(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_dir = tmp_path / "state"
+    ngx_dir = tmp_path / "nginx"
+    le_dir = tmp_path / "letsencrypt"
+    xray_dir = tmp_path / "xray"
+    state_dir.mkdir()
+    ngx_dir.mkdir()
+    (le_dir / "live" / "eu1.example.net").mkdir(parents=True)
+    (le_dir / "live" / "eu1.example.net" / "fullchain.pem").write_text("CERT\n", encoding="utf-8")
+    (le_dir / "live" / "eu1.example.net" / "privkey.pem").write_text("KEY\n", encoding="utf-8")
+    xray_dir.mkdir()
+    (ngx_dir / "nginx.conf").write_text("events { worker_connections 768; }\nhttp {}\n", encoding="utf-8")
+
+    fake_nginx = bin_dir / "nginx"
+    fake_nginx.write_text(
+        '#!/usr/bin/env bash\nif [[ "${1:-}" == "-v" ]]; then echo "nginx version: nginx/1.26.2" >&2; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    fake_nginx.chmod(0o755)
+    fake_xray = bin_dir / "xray"
+    fake_xray.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_xray.chmod(0o755)
+
+    state_file = state_dir / "state.json"
+    clients_file = state_dir / "clients.json"
+    links_file = state_dir / "links.json"
+    xray_cfg = xray_dir / "config.json"
+
+    state_file.write_text(
+        json.dumps(
+            {
+                "role": "eu_hub",
+                "domain": "eu1.example.net",
+                "relay_port": "443",
+                "bridge_transport": "xhttp",
+                "bridge_xhttp_path": "",
+                "bridge_fp": "firefox",
+                "tunnel_uuid": str(uuid.uuid4()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    clients_file.write_text(json.dumps({"clients": {}}), encoding="utf-8")
+    links_file.write_text(json.dumps({"exit_nodes": []}), encoding="utf-8")
+
+    script = f"""
+set -euo pipefail
+export PATH="{bin_dir}:$PATH"
+export SCRIPT_DIR="{REPO_ROOT}"
+export STATE_DIR="{state_dir}"
+export STATE_FILE="{state_file}"
+export CLIENTS_FILE="{clients_file}"
+export LINKS_FILE="{links_file}"
+export XRAY_CONFIG_DIR="{xray_dir}"
+export XRAY_CONFIG="{xray_cfg}"
+export XRAY_BIN="{fake_xray}"
+export NGINX_CONF_DIR="{ngx_dir}"
+export LETSENCRYPT_DIR="{le_dir}"
+BROKEN_MODULE_IDS=()
+source "{STATE_SH}"
+source "{BUILDER_SH}"
+source "{BASE_SH}"
+install_nginx_if_missing() {{ :; }}
+ensure_xray_config_permissions() {{ :; }}
+sync_xhttp_upstreams_conf() {{ :; }}
+setup_base_api_nginx() {{ :; }}
+warn() {{ echo "WARN:$*" >&2; }}
+
+assemble_v2_hub_config
+echo "GENERATED_PATH=$(get_state_val bridge_xhttp_path '')"
+echo "FB_ON=$(test -e "{ngx_dir}/sites-enabled/just1k-fallback80.conf" && echo yes || echo no)"
+
+set_state_val "bridge_xhttp_path" "/assets_abcd1234/"
+assemble_v2_hub_config
+echo "NORMALIZED_PATH=$(get_state_val bridge_xhttp_path '')"
+
+set_state_val "bridge_transport" "vision"
+assemble_v2_hub_config
+"""
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    saved_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved_state["bridge_xhttp_path"] == "/assets_abcd1234"
+    assert not (ngx_dir / "sites-enabled" / "just1k-fallback80.conf").exists()
+    assert "GENERATED_PATH=/assets_" in proc.stdout
+    assert "FB_ON=yes" in proc.stdout
+    assert "NORMALIZED_PATH=/assets_abcd1234" in proc.stdout
+
+
+@pytest.mark.skipif(not _posix_bash_available(), reason="POSIX bash required")
+def test_eu_hub_toggle_transport_and_fp_success_and_whitelist_display(tmp_path: Path) -> None:
+    actions_log = tmp_path / "actions.log"
+    state_dir = tmp_path / "state"
+    state_file = state_dir / "state.json"
+    links_file = state_dir / "links.json"
+    state_dir.mkdir()
+    state_file.write_text(
+        json.dumps(
+            {
+                "role": "eu_hub",
+                "domain": "eu1.example.net",
+                "relay_port": "443",
+                "bridge_transport": "vision",
+                "bridge_fp": "hellochrome_155",
+                "bridge_xhttp_path": "",
+                "tunnel_uuid": "11111111-1111-1111-1111-111111111111",
+            }
+        ),
+        encoding="utf-8",
+    )
+    links_file.write_text(json.dumps({"allowed_ru_ips": ["192.0.2.10"]}), encoding="utf-8")
+
+    script = f"""
+set -euo pipefail
+export STATE_DIR="{state_dir}"
+export STATE_FILE="{state_file}"
+export LINKS_FILE="{links_file}"
+source "{STATE_SH}"
+source "{EU_HUB_SH}"
+BOLD="" CYAN="" YELLOW="" NC="" DIM=""
+clear() {{ :; }}
+title() {{ echo "TITLE:$*"; }}
+log() {{ echo "LOG:$*" >> "{actions_log}"; }}
+warn() {{ echo "WARN:$*" >> "{actions_log}"; }}
+get_public_ipv4() {{ echo "198.51.100.10"; }}
+apply_v2_hub_configuration() {{ echo "apply_ok" >> "{actions_log}"; return 0; }}
+
+printf 'y\\n' | _eu_hub_toggle_bridge_transport
+echo "AFTER_XHTTP=$(get_state_val bridge_transport '')|$(get_state_val bridge_xhttp_path '')"
+printf '3\\n' | _eu_hub_change_bridge_fp
+echo "AFTER_FP=$(get_state_val bridge_fp '')"
+printf '\\n' | _eu_hub_show_ru_whitelist
+printf 'y\\n' | _eu_hub_toggle_bridge_transport
+echo "AFTER_VISION=$(get_state_val bridge_transport '')"
+"""
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "AFTER_XHTTP=xhttp|/assets_" in proc.stdout
+    assert "AFTER_FP=firefox" in proc.stdout
+    assert "AFTER_VISION=vision" in proc.stdout
+    assert "192.0.2.10" in proc.stdout
+    assert "Транспорт:" in proc.stdout
+    assert "XHTTP Path:" in proc.stdout
+    assert "uTLS FP:" in proc.stdout
+    assert "WARN:" not in actions_log.read_text(encoding="utf-8")
