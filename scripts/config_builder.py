@@ -347,6 +347,10 @@ def main():
         else:
             tls_cfg["fingerprint"] = "unsafe"
 
+        sockopt_cfg = {
+            "tcpKeepAliveIdle": 60,
+            "tcpKeepAliveInterval": 15,
+        }
         if transport == "xhttp":
             xhttp_path = str(peer.get("xhttp_path") or peer.get("path") or "").strip()
             if not is_valid_secret_base_path(xhttp_path):
@@ -363,10 +367,7 @@ def main():
                         "xmux": dict(_DEFAULT_BRIDGE_XHTTP_XMUX),
                     },
                 },
-                "sockopt": {
-                    "tcpKeepAliveIdle": 60,
-                    "tcpKeepAliveInterval": 15,
-                },
+                "sockopt": sockopt_cfg,
             }
         else:
             if flow:
@@ -375,10 +376,7 @@ def main():
                 "network": "tcp",
                 "security": "tls",
                 "tlsSettings": tls_cfg,
-                "sockopt": {
-                    "tcpKeepAliveIdle": 60,
-                    "tcpKeepAliveInterval": 15,
-                },
+                "sockopt": sockopt_cfg,
             }
 
         return {
