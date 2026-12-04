@@ -505,8 +505,10 @@ def test_ru_hub_bridge_xhttp_fp_and_dedup_invariants(tmp_path: Path) -> None:
     assert sorted(cfg["observatory"]["subjectSelector"]) == ["bridge-std-de1", "bridge-std-de2"]
 
 
-def test_bridge_spec_and_node_status_bridge_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bridge_spec_validation() -> None:
+    pytest.importorskip("pydantic")
     import importlib.util
+    from pydantic import ValidationError
 
     schemas_spec = importlib.util.spec_from_file_location(
         "schemas_under_test", REPO_ROOT / "scripts" / "xray_api" / "schemas.py"
@@ -514,10 +516,7 @@ def test_bridge_spec_and_node_status_bridge_fields(monkeypatch: pytest.MonkeyPat
     assert schemas_spec is not None and schemas_spec.loader is not None
     schemas_mod = importlib.util.module_from_spec(schemas_spec)
     schemas_spec.loader.exec_module(schemas_mod)
-    from pydantic import ValidationError
-
     BridgeSpec = schemas_mod.BridgeSpec
-    app = load_xray_api_app()
 
     # Empty string xhttp_path under vision is normalized to None instead of raising 422
     spec_vision = BridgeSpec(
@@ -554,6 +553,10 @@ def test_bridge_spec_and_node_status_bridge_fields(monkeypatch: pytest.MonkeyPat
             transport="xhttp",
             xhttp_path="",
         )
+
+
+def test_node_status_bridge_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = load_xray_api_app()
 
     meta: dict[str, Any] = {
         "role": "eu_hub",
