@@ -35,8 +35,11 @@ _eu_hub_get_bridge_fp() {
 
 _eu_hub_show_ru_whitelist() {
     clear
-    local relay_port my_ip domain t_uuid
+    local relay_port my_ip domain t_uuid cur_tr cur_fp cur_xp
     relay_port="$(_eu_hub_get_relay_port)"
+    cur_tr="$(_eu_hub_get_bridge_transport)"
+    cur_fp="$(_eu_hub_get_bridge_fp)"
+    cur_xp="$(get_state_val "bridge_xhttp_path" "" 2>/dev/null || echo "")"
     title "ДОСТУП ОТ РУ ХАБОВ (UFW ${relay_port}, СИНХРОНИЗАЦИЯ БОТА)"
     my_ip="$(get_public_ipv4 2>/dev/null || echo "-")"
     domain="$(get_state_val "domain" "-")"
@@ -46,6 +49,11 @@ _eu_hub_show_ru_whitelist() {
     echo -e "    IP:          ${CYAN}${my_ip}${NC}"
     echo -e "    Порт:        ${CYAN}${relay_port}${NC}"
     echo -e "    SNI (FQDN):  ${CYAN}${domain}${NC}"
+    echo -e "    Транспорт:   ${CYAN}${cur_tr}${NC}"
+    if [[ "$cur_tr" == "xhttp" ]]; then
+        echo -e "    XHTTP Path:  ${CYAN}${cur_xp:-авто-генерация}${NC}"
+    fi
+    echo -e "    uTLS FP:     ${CYAN}${cur_fp}${NC}"
     echo -e "    Bridge UUID: ${YELLOW}${t_uuid}${NC}\n"
 
     echo -e "  ${BOLD}Разрешённые IP РУ ХАБов (синхронизированы ботом в links.json):${NC}"
@@ -120,7 +128,7 @@ _eu_hub_change_relay_port() {
 }
 
 _eu_hub_toggle_bridge_transport() {
-    local cur_tr="" next_tr="" cur_path="" gen_path=""
+    local cur_tr="" next_tr="" cur_path="" gen_path="" confirm_tr=""
     cur_tr="$(_eu_hub_get_bridge_transport)"
     if [[ "$cur_tr" == "xhttp" ]]; then
         next_tr="vision"
@@ -131,6 +139,12 @@ _eu_hub_toggle_bridge_transport() {
     echo ""
     echo -e "  Текущий транспорт моста: ${CYAN}${cur_tr}${NC}"
     echo -e "  Переключение на:         ${CYAN}${next_tr}${NC}"
+    echo -e "  ${YELLOW}Внимание:${NC} до синхронизации с РУ ХАБами (до ~60 сек) мост через этот узел будет недоступен."
+    read -rp "Продолжить переключение транспорта моста? [y/N]: " confirm_tr || true
+    if [[ ! "$confirm_tr" =~ ^[Yy]$ ]]; then
+        warn "Переключение транспорта моста отменено."
+        return 0
+    fi
     if [[ "$next_tr" == "xhttp" ]]; then
         cur_path="$(get_state_val "bridge_xhttp_path" "" 2>/dev/null || echo "")"
         if [[ -z "$cur_path" || "$cur_path" == "-" ]]; then

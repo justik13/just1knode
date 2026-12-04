@@ -120,6 +120,15 @@ def is_valid_secret_base_path(val):
     return not clean.startswith(("/sub/", "/std/"))
 
 
+def normalize_bridge_xhttp_path(val):
+    if not isinstance(val, str):
+        return ""
+    clean = val.strip().rstrip("/")
+    if len(clean) > 128 or not is_valid_secret_base_path(clean):
+        return ""
+    return clean
+
+
 def main():
     if len(sys.argv) < 13:
         sys.stderr.write(
@@ -352,8 +361,8 @@ def main():
             "tcpKeepAliveInterval": 15,
         }
         if transport == "xhttp":
-            xhttp_path = str(peer.get("xhttp_path") or peer.get("path") or "").strip()
-            if not is_valid_secret_base_path(xhttp_path):
+            xhttp_path = normalize_bridge_xhttp_path(peer.get("xhttp_path") or peer.get("path") or "")
+            if not xhttp_path:
                 return None
             stream_settings = {
                 "network": "xhttp",
@@ -588,7 +597,7 @@ def main():
             except (TypeError, ValueError):
                 p_port = 443
             tr = normalize_bridge_transport(peer.get("transport"))
-            xp = str(peer.get("xhttp_path") or peer.get("path") or "").strip() if tr == "xhttp" else ""
+            xp = normalize_bridge_xhttp_path(peer.get("xhttp_path") or peer.get("path") or "") if tr == "xhttp" else ""
             return (
                 str(peer.get("ip") or "").strip(),
                 p_port,
@@ -975,9 +984,11 @@ def main():
         bridge_transport = normalize_bridge_transport(state.get("bridge_transport"))
         bridge_xhttp_path = ""
         if bridge_transport == "xhttp":
-            raw_bxp = str(state.get("bridge_xhttp_path") or "").strip()
-            if is_valid_secret_base_path(raw_bxp):
-                bridge_xhttp_path = raw_bxp
+            norm_bxp = normalize_bridge_xhttp_path(state.get("bridge_xhttp_path") or "")
+            if norm_bxp:
+                bridge_xhttp_path = norm_bxp
+                if norm_bxp != str(state.get("bridge_xhttp_path") or ""):
+                    resolved_bridge_xhttp_path = bridge_xhttp_path
             else:
                 bridge_xhttp_path = f"/assets_{secrets.token_hex(4)}"
                 resolved_bridge_xhttp_path = bridge_xhttp_path
@@ -1030,7 +1041,10 @@ def main():
             eu_inbound_settings = {
                 "clients": list(in_clients_map.values()),
                 "decryption": "none",
-                "fallbacks": [{"dest": "127.0.0.1:80"}],
+                "fallbacks": [
+                    {"alpn": "h2", "dest": "127.0.0.1:81"},
+                    {"dest": "127.0.0.1:80"},
+                ],
             }
             eu_stream_settings = {
                 "network": "tcp",

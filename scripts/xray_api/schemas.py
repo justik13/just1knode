@@ -170,9 +170,13 @@ class BridgeSpec(BaseModel):
         if self.location_code is not None:
             self.location_code = self.location_code.strip().lower() or None
         if self.xhttp_path is not None:
-            self.xhttp_path = validate_secret_path_strict(
-                self.xhttp_path, field_name="xhttp_path", max_len=128
-            )
+            cleaned_xp = self.xhttp_path.strip()
+            if not cleaned_xp:
+                self.xhttp_path = None
+            else:
+                self.xhttp_path = validate_secret_path_strict(
+                    cleaned_xp, field_name="xhttp_path", max_len=128
+                )
         if self.transport == "xhttp" and not self.xhttp_path:
             raise ValueError("xhttp_path is required when bridge transport is 'xhttp'")
         return self
