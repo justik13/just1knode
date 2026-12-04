@@ -135,7 +135,7 @@ def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path
     bridge_outs = [ob for ob in cfg["outbounds"] if ob.get("tag", "").startswith("bridge-")]
     assert len(bridge_outs) == 2
     for ob in bridge_outs:
-        assert ob["streamSettings"]["tlsSettings"]["fingerprint"] == "firefox"
+        assert ob["streamSettings"]["tlsSettings"]["fingerprint"] == "hellochrome_155"
 
     ports = [ib["port"] for ib in cfg["inbounds"] if "port" in ib]
     assert len(ports) == len(set(ports))
