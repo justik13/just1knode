@@ -321,7 +321,7 @@ def main():
         if flow:
             user_cfg["flow"] = flow
         if use_utls:
-            tls_cfg["fingerprint"] = "firefox"
+            tls_cfg["fingerprint"] = "hellochrome_155"
         else:
             tls_cfg["fingerprint"] = "unsafe"
         ob = {
