@@ -837,9 +837,9 @@ assemble_v2_hub_config
 
     saved_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert saved_state["bridge_xhttp_path"] == "/assets_abcd1234"
-    assert not (ngx_dir / "sites-enabled" / "just1k-fallback80.conf").exists()
+    assert (ngx_dir / "sites-enabled" / "just1k-fallback80.conf").exists()
     assert "GENERATED_PATH=/assets_" in proc.stdout
-    assert "FB_ON=yes" in proc.stdout
+    assert "FB_ON=no" in proc.stdout
     assert "NORMALIZED_PATH=/assets_abcd1234" in proc.stdout
 
 
