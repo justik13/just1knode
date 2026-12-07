@@ -1404,6 +1404,31 @@ async def _bridge_probe_loop() -> None:
         await asyncio.sleep(max(5.0, float(BRIDGE_PROBE_INTERVAL) - elapsed))
 
 
+EPOCH_WATCHER_INTERVAL = float(os.getenv("EPOCH_WATCHER_INTERVAL", "15.0"))
+
+
+async def _epoch_watcher_loop() -> None:
+    """Autonomously detect Xray PID/epoch restarts on ru_hub and restore clients from clients.json
+    even when the bot is offline or unreachable (e.g. Xray crash/OOM or certbot restart).
+    """
+    await asyncio.sleep(min(15.0, max(5.0, float(EPOCH_WATCHER_INTERVAL))))
+    while True:
+        try:
+            if epoch_manager is not None and not _is_apply_in_progress():
+                running_epoch = epoch_manager.get_current_running_epoch()
+                if running_epoch and grpc_client._active_users_epoch != running_epoch:
+                    await asyncio.to_thread(
+                        sync_active_users_with_epoch,
+                        running_epoch,
+                        blocking=False,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Epoch watcher cycle error: %s", exc)
+        await asyncio.sleep(max(5.0, float(EPOCH_WATCHER_INTERVAL)))
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Startup: restore clients to Xray strictly as ephemeral hints
@@ -1413,6 +1438,7 @@ async def lifespan(_app: FastAPI):
     logger.info("Starting Just1kBot Xray API Agent on inbounds: %s", target_inbounds)
     bg_task = None
     bridge_probe_task = None
+    epoch_watcher_task = None
     try:
         retries = 5
         while retries > 0:
@@ -1450,10 +1476,11 @@ async def lifespan(_app: FastAPI):
         logger.error("Startup client restoration error: %s", e)
     if str(get_node_state_metadata().get("role") or "") == "ru_hub":
         bridge_probe_task = asyncio.create_task(_bridge_probe_loop())
+        epoch_watcher_task = asyncio.create_task(_epoch_watcher_loop())
     yield
     # Shutdown
     tasks_to_await = []
-    for t in (bridge_probe_task, bg_task):
+    for t in (epoch_watcher_task, bridge_probe_task, bg_task):
         if t is not None and not t.done():
             t.cancel()
             tasks_to_await.append(t)

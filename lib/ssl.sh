@@ -173,6 +173,8 @@ if [[ -f /etc/systemd/system/xray-api.service ]]; then
     if ! systemctl is-active --quiet xray-api 2>/dev/null; then
         systemctl reset-failed xray-api 2>/dev/null || true
         systemctl start xray-api 2>/dev/null || true
+    elif command -v curl >/dev/null 2>&1; then
+        curl -sf --max-time 3 http://127.0.0.1:5001/health >/dev/null 2>&1 || true
     fi
 fi
 EOF
