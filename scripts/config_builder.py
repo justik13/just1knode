@@ -357,8 +357,8 @@ def main():
             tls_cfg["fingerprint"] = "unsafe"
 
         sockopt_cfg = {
-            "tcpKeepAliveIdle": 60,
-            "tcpKeepAliveInterval": 15,
+            "tcpKeepAliveIdle": 300,
+            "tcpKeepAliveInterval": 60,
         }
         if transport == "xhttp":
             xhttp_path = normalize_bridge_xhttp_path(peer.get("xhttp_path") or peer.get("path") or "")
@@ -439,6 +439,14 @@ def main():
     api_rule = {"type": "field", "inboundTag": ["just1k-wl-api-grpc"], "outboundTag": "api"}
 
     if role == "ru_hub":
+        cfg["dns"] = {
+            "queryStrategy": "UseIPv4",
+            "servers": [
+                "https+local://77.88.8.8/dns-query",
+                "https+local://77.88.8.1/dns-query",
+                "localhost",
+            ],
+        }
         cfg["routing"]["domainStrategy"] = "AsIs"
         has_vless_tls = mod_on("vless_tls")
         has_xhttp = mod_on("vless_xhttp")
@@ -614,6 +622,7 @@ def main():
         std_tags_by_loc = {}
         std_default_by_loc = {}
         std_all_tags = []
+        std_eu_ips = set()
         std_default_tag = None
         for idx, p in enumerate(std_bridges_raw):
             if not isinstance(p, dict):
@@ -626,6 +635,9 @@ def main():
             ob = build_bridge_outbound(ob_tag, p)
             if ob is None:
                 continue
+            p_ip = str(p.get("ip") or "").strip().lower()
+            if p_ip:
+                std_eu_ips.add(p_ip)
             std_outbounds[p_code] = ob_tag
             std_sig_to_tag[_bridge_conn_signature(p)] = ob_tag
             std_tags_by_loc.setdefault(loc_key, []).append(ob_tag)
@@ -641,6 +653,7 @@ def main():
         bi_tags_by_loc = {}
         bi_default_by_loc = {}
         bi_all_tags = []
+        bi_eu_ips = set()
         bi_default_tag = None
         for idx, p in enumerate(bi_bridges_raw):
             if not isinstance(p, dict):
@@ -659,6 +672,9 @@ def main():
                 if ob is None:
                     continue
                 cfg["outbounds"].append(ob)
+            p_ip = str(p.get("ip") or "").strip().lower()
+            if p_ip:
+                bi_eu_ips.add(p_ip)
             bi_outbounds[p_code] = ob_tag
             loc_tags = bi_tags_by_loc.setdefault(loc_key, [])
             if ob_tag not in loc_tags:
@@ -774,14 +790,22 @@ def main():
 
         # Zero-Trust Fallback: иностранный трафик без моста ИДЁТ В BLACKHOLE, НИКОГДА НЕ В DIRECT!
         if std_inbounds:
-            std_fb_kw = _route_target_for_tags("bal-std-default", std_all_tags, std_default_tag or "just1k-wl-block")
+            std_fb_kw = (
+                _route_target_for_tags("bal-std-default", std_all_tags, std_default_tag or "just1k-wl-block", std_default_tag)
+                if len(std_eu_ips) >= 2
+                else {"outboundTag": std_default_tag or "just1k-wl-block"}
+            )
             rules.append({
                 "type": "field",
                 "inboundTag": std_inbounds,
                 **std_fb_kw,
             })
         if bi_inbounds:
-            bi_fb_kw = _route_target_for_tags("bal-bi-default", bi_all_tags, bi_default_tag or "just1k-wl-block")
+            bi_fb_kw = (
+                _route_target_for_tags("bal-bi-default", bi_all_tags, bi_default_tag or "just1k-wl-block", bi_default_tag)
+                if len(bi_eu_ips) >= 2
+                else {"outboundTag": bi_default_tag or "just1k-wl-block"}
+            )
             rules.append({
                 "type": "field",
                 "inboundTag": bi_inbounds,
