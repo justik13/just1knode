@@ -1278,36 +1278,43 @@ async def _probe_target_with_confirmation(
             return False, 0, None, p_err, True
         return p_ok, p_bytes, p_lat, p_err, False
 
-    for tag_idx, tag in enumerate(tags):
+    if not probe_urls or not tags:
+        return False, used_tag, 0, None, err_msg, False
+
+    if len(tags) >= 2:
+        # Pair distinct exit tags with distinct URLs so one dead exit or probe host
+        # cannot stall a bridge across tags * urls full timeouts.
+        probe_candidates = [(tag, probe_urls[idx % len(probe_urls)]) for idx, tag in enumerate(tags)]
+    else:
+        probe_candidates = [(tags[0], url) for url in probe_urls]
+
+    for cand_idx, (tag, probe_url) in enumerate(probe_candidates):
         used_tag = tag
-        for url_idx, probe_url in enumerate(probe_urls):
-            ok, bytes_read, latency_ms, err_msg, interrupted = await _run_probe(
-                tag, probe_url, pause=(tag_idx > 0 or url_idx > 0)
+        ok, bytes_read, latency_ms, err_msg, interrupted = await _run_probe(
+            tag, probe_url, pause=(cand_idx > 0)
+        )
+        if interrupted:
+            return False, used_tag, 0, None, err_msg, True
+        if not ok:
+            had_failure = True
+            continue
+        if not had_failure:
+            return True, used_tag, bytes_read, latency_ms, err_msg, False
+        # Confirm consecutive passes on the winning (tag, url) to filter 50-80% packet loss.
+        confirm_ok = True
+        for _ in range(_BRIDGE_CONFIRM_PROBES_AFTER_FAIL):
+            conf_ok, bytes_read, latency_ms, err_msg, interrupted = await _run_probe(
+                tag, probe_url, pause=True
             )
             if interrupted:
                 return False, used_tag, 0, None, err_msg, True
-            if not ok:
-                had_failure = True
-                continue
-            if not had_failure:
-                return True, used_tag, bytes_read, latency_ms, err_msg, False
-            # Confirm consecutive passes on the winning (tag, url) to filter 50-80% packet loss.
-            confirm_ok = True
-            for _ in range(_BRIDGE_CONFIRM_PROBES_AFTER_FAIL):
-                conf_ok, bytes_read, latency_ms, err_msg, interrupted = await _run_probe(
-                    tag, probe_url, pause=True
-                )
-                if interrupted:
-                    return False, used_tag, 0, None, err_msg, True
-                if not conf_ok:
-                    confirm_ok = False
-                    break
-            if confirm_ok:
-                return True, used_tag, bytes_read, latency_ms, err_msg, False
-            ok = False
-            had_failure = True
-            # Passing once then failing confirmation on this tag indicates instability; move to next tag.
-            break
+            if not conf_ok:
+                confirm_ok = False
+                break
+        if confirm_ok:
+            return True, used_tag, bytes_read, latency_ms, err_msg, False
+        ok = False
+        had_failure = True
 
     return ok, used_tag, bytes_read, latency_ms, err_msg, False
 
