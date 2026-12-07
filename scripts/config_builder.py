@@ -357,8 +357,8 @@ def main():
             tls_cfg["fingerprint"] = "unsafe"
 
         sockopt_cfg = {
-            "tcpKeepAliveIdle": 60,
-            "tcpKeepAliveInterval": 15,
+            "tcpKeepAliveIdle": 300,
+            "tcpKeepAliveInterval": 60,
         }
         if transport == "xhttp":
             xhttp_path = normalize_bridge_xhttp_path(peer.get("xhttp_path") or peer.get("path") or "")
@@ -615,6 +615,7 @@ def main():
         std_default_by_loc = {}
         std_all_tags = []
         std_default_tag = None
+        std_default_loc = None
         for idx, p in enumerate(std_bridges_raw):
             if not isinstance(p, dict):
                 continue
@@ -635,6 +636,7 @@ def main():
                 std_default_by_loc[loc_key] = ob_tag
             if not std_default_tag or p.get("is_default"):
                 std_default_tag = ob_tag
+                std_default_loc = loc_key
 
         # Outbounds для БИ (bi_bridges) — переиспользуем идентичные std-мосты без дублирования пулов и observatory
         bi_outbounds = {}
@@ -642,6 +644,7 @@ def main():
         bi_default_by_loc = {}
         bi_all_tags = []
         bi_default_tag = None
+        bi_default_loc = None
         for idx, p in enumerate(bi_bridges_raw):
             if not isinstance(p, dict):
                 continue
@@ -669,6 +672,7 @@ def main():
                 bi_default_by_loc[loc_key] = ob_tag
             if not bi_default_tag or p.get("is_default"):
                 bi_default_tag = ob_tag
+                bi_default_loc = loc_key
 
         # Outbounds для фонового зондирования временно исключённых eu_hub (probe_bridges)
         probe_bridges_raw = links.get("probe_bridges") if isinstance(links.get("probe_bridges"), list) else []
@@ -774,14 +778,22 @@ def main():
 
         # Zero-Trust Fallback: иностранный трафик без моста ИДЁТ В BLACKHOLE, НИКОГДА НЕ В DIRECT!
         if std_inbounds:
-            std_fb_kw = _route_target_for_tags("bal-std-default", std_all_tags, std_default_tag or "just1k-wl-block")
+            std_fb_tags = (
+                std_tags_by_loc.get(std_default_loc)
+                or ([std_default_tag] if std_default_tag else std_all_tags)
+            )
+            std_fb_kw = _route_target_for_tags("bal-std-default", std_fb_tags, std_default_tag or "just1k-wl-block")
             rules.append({
                 "type": "field",
                 "inboundTag": std_inbounds,
                 **std_fb_kw,
             })
         if bi_inbounds:
-            bi_fb_kw = _route_target_for_tags("bal-bi-default", bi_all_tags, bi_default_tag or "just1k-wl-block")
+            bi_fb_tags = (
+                bi_tags_by_loc.get(bi_default_loc)
+                or ([bi_default_tag] if bi_default_tag else bi_all_tags)
+            )
+            bi_fb_kw = _route_target_for_tags("bal-bi-default", bi_fb_tags, bi_default_tag or "just1k-wl-block")
             rules.append({
                 "type": "field",
                 "inboundTag": bi_inbounds,
