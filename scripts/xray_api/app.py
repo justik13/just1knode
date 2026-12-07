@@ -1243,7 +1243,7 @@ def _probe_via_socks5_sync(
                     s.close()
 
 
-_BRIDGE_CONFIRM_PROBES_AFTER_FAIL = 2
+_BRIDGE_CONFIRM_PROBES_AFTER_FAIL = 1
 
 
 async def _probe_target_with_confirmation(
@@ -1251,7 +1251,7 @@ async def _probe_target_with_confirmation(
     tags: list[str],
     probe_urls: list[str],
 ) -> tuple[bool, str, int, int | None, str | None, bool]:
-    """Probe bridge exit candidates and confirm twice if an earlier candidate failed."""
+    """Probe bridge exit candidates and confirm once if an earlier candidate failed."""
     used_tag = tags[0] if tags else ""
     ok = False
     bytes_read = 0
@@ -1259,26 +1259,32 @@ async def _probe_target_with_confirmation(
     err_msg: str | None = "No probe URL configured"
     had_failure = False
 
-    for tag_idx, tag in enumerate(tags):
-        if tag_idx > 0:
+    async def _run_probe(
+        tag: str, probe_url: str, *, pause: bool = False
+    ) -> tuple[bool, int, int | None, str | None, bool]:
+        if pause:
             await asyncio.sleep(0.5)
             if _is_apply_in_progress():
-                return False, used_tag, 0, None, err_msg, True
+                return False, 0, None, err_msg, True
+        p_ok, p_bytes, p_lat, p_err = await asyncio.to_thread(
+            _probe_via_socks5_sync,
+            socks_port,
+            tag,
+            probe_url,
+            BRIDGE_PROBE_MIN_BYTES,
+            BRIDGE_PROBE_TIMEOUT,
+        )
+        if _is_apply_in_progress():
+            return False, 0, None, p_err, True
+        return p_ok, p_bytes, p_lat, p_err, False
+
+    for tag_idx, tag in enumerate(tags):
         used_tag = tag
         for url_idx, probe_url in enumerate(probe_urls):
-            if url_idx > 0:
-                await asyncio.sleep(0.5)
-                if _is_apply_in_progress():
-                    return False, used_tag, 0, None, err_msg, True
-            ok, bytes_read, latency_ms, err_msg = await asyncio.to_thread(
-                _probe_via_socks5_sync,
-                socks_port,
-                tag,
-                probe_url,
-                BRIDGE_PROBE_MIN_BYTES,
-                BRIDGE_PROBE_TIMEOUT,
+            ok, bytes_read, latency_ms, err_msg, interrupted = await _run_probe(
+                tag, probe_url, pause=(tag_idx > 0 or url_idx > 0)
             )
-            if _is_apply_in_progress():
+            if interrupted:
                 return False, used_tag, 0, None, err_msg, True
             if not ok:
                 had_failure = True
@@ -1288,20 +1294,11 @@ async def _probe_target_with_confirmation(
             # Confirm consecutive passes on the winning (tag, url) to filter 50-80% packet loss.
             confirm_ok = True
             for _ in range(_BRIDGE_CONFIRM_PROBES_AFTER_FAIL):
-                await asyncio.sleep(0.5)
-                if _is_apply_in_progress():
-                    return False, used_tag, 0, None, err_msg, True
-                conf_ok, conf_bytes, conf_lat, conf_err = await asyncio.to_thread(
-                    _probe_via_socks5_sync,
-                    socks_port,
-                    tag,
-                    probe_url,
-                    BRIDGE_PROBE_MIN_BYTES,
-                    BRIDGE_PROBE_TIMEOUT,
+                conf_ok, bytes_read, latency_ms, err_msg, interrupted = await _run_probe(
+                    tag, probe_url, pause=True
                 )
-                if _is_apply_in_progress():
+                if interrupted:
                     return False, used_tag, 0, None, err_msg, True
-                bytes_read, latency_ms, err_msg = conf_bytes, conf_lat, conf_err
                 if not conf_ok:
                     confirm_ok = False
                     break

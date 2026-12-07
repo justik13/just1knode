@@ -440,7 +440,6 @@ def main():
 
     if role == "ru_hub":
         cfg["dns"] = {
-            "tag": "dns-internal",
             "queryStrategy": "UseIPv4",
             "servers": [
                 "https+local://77.88.8.8/dns-query",
@@ -623,8 +622,8 @@ def main():
         std_tags_by_loc = {}
         std_default_by_loc = {}
         std_all_tags = []
+        std_eu_ips = set()
         std_default_tag = None
-        std_default_loc = None
         for idx, p in enumerate(std_bridges_raw):
             if not isinstance(p, dict):
                 continue
@@ -636,6 +635,9 @@ def main():
             ob = build_bridge_outbound(ob_tag, p)
             if ob is None:
                 continue
+            p_ip = str(p.get("ip") or "").strip().lower()
+            if p_ip:
+                std_eu_ips.add(p_ip)
             std_outbounds[p_code] = ob_tag
             std_sig_to_tag[_bridge_conn_signature(p)] = ob_tag
             std_tags_by_loc.setdefault(loc_key, []).append(ob_tag)
@@ -645,15 +647,14 @@ def main():
                 std_default_by_loc[loc_key] = ob_tag
             if not std_default_tag or p.get("is_default"):
                 std_default_tag = ob_tag
-                std_default_loc = loc_key
 
         # Outbounds для БИ (bi_bridges) — переиспользуем идентичные std-мосты без дублирования пулов и observatory
         bi_outbounds = {}
         bi_tags_by_loc = {}
         bi_default_by_loc = {}
         bi_all_tags = []
+        bi_eu_ips = set()
         bi_default_tag = None
-        bi_default_loc = None
         for idx, p in enumerate(bi_bridges_raw):
             if not isinstance(p, dict):
                 continue
@@ -671,6 +672,9 @@ def main():
                 if ob is None:
                     continue
                 cfg["outbounds"].append(ob)
+            p_ip = str(p.get("ip") or "").strip().lower()
+            if p_ip:
+                bi_eu_ips.add(p_ip)
             bi_outbounds[p_code] = ob_tag
             loc_tags = bi_tags_by_loc.setdefault(loc_key, [])
             if ob_tag not in loc_tags:
@@ -681,7 +685,6 @@ def main():
                 bi_default_by_loc[loc_key] = ob_tag
             if not bi_default_tag or p.get("is_default"):
                 bi_default_tag = ob_tag
-                bi_default_loc = loc_key
 
         # Outbounds для фонового зондирования временно исключённых eu_hub (probe_bridges)
         probe_bridges_raw = links.get("probe_bridges") if isinstance(links.get("probe_bridges"), list) else []
@@ -764,8 +767,7 @@ def main():
                 })
 
         all_client_inbounds = list(dict.fromkeys(std_inbounds + bi_inbounds))
-        dns_rule = {"type": "field", "inboundTag": ["dns-internal"], "outboundTag": "just1k-wl-direct"}
-        rules = [api_rule, dns_rule] + antiabuse_rules() + probe_rules
+        rules = [api_rule] + antiabuse_rules() + probe_rules
         if all_client_inbounds:
             # Строго прямой выход для РФ-трафика (домены РФ + GeoIP RU)
             rules.append(
@@ -788,22 +790,22 @@ def main():
 
         # Zero-Trust Fallback: иностранный трафик без моста ИДЁТ В BLACKHOLE, НИКОГДА НЕ В DIRECT!
         if std_inbounds:
-            std_fb_tags = (
-                std_tags_by_loc.get(std_default_loc)
-                or ([std_default_tag] if std_default_tag else std_all_tags)
+            std_fb_kw = (
+                _route_target_for_tags("bal-std-default", std_all_tags, std_default_tag or "just1k-wl-block", std_default_tag)
+                if len(std_eu_ips) >= 2
+                else {"outboundTag": std_default_tag or "just1k-wl-block"}
             )
-            std_fb_kw = _route_target_for_tags("bal-std-default", std_fb_tags, std_default_tag or "just1k-wl-block")
             rules.append({
                 "type": "field",
                 "inboundTag": std_inbounds,
                 **std_fb_kw,
             })
         if bi_inbounds:
-            bi_fb_tags = (
-                bi_tags_by_loc.get(bi_default_loc)
-                or ([bi_default_tag] if bi_default_tag else bi_all_tags)
+            bi_fb_kw = (
+                _route_target_for_tags("bal-bi-default", bi_all_tags, bi_default_tag or "just1k-wl-block", bi_default_tag)
+                if len(bi_eu_ips) >= 2
+                else {"outboundTag": bi_default_tag or "just1k-wl-block"}
             )
-            bi_fb_kw = _route_target_for_tags("bal-bi-default", bi_fb_tags, bi_default_tag or "just1k-wl-block")
             rules.append({
                 "type": "field",
                 "inboundTag": bi_inbounds,
