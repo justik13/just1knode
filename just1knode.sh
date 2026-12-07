@@ -375,9 +375,11 @@ show_v2_connection_card() {
             echo -e "  Sub-прокси:  ${CYAN}${bot_dom}${NC} (${sub_pref})"
         fi
     elif [[ "$role" == "eu_hub" ]]; then
-        local t_uuid
+        local t_uuid relay_port
         t_uuid="$(get_state_val "tunnel_uuid" "-")"
-        echo -e "  Порт моста:  ${CYAN}443/tcp${NC}"
+        relay_port="$(get_state_val "relay_port" "443")"
+        [[ "$relay_port" =~ ^[0-9]+$ ]] || relay_port="443"
+        echo -e "  Порт моста:  ${CYAN}${relay_port}/tcp${NC}"
         echo -e "  Tunnel UUID: ${YELLOW}${t_uuid}${NC}"
     elif [[ "$role" == "exit_node" ]]; then
         local t_uuid
@@ -590,7 +592,10 @@ show_status() {
                 done
             fi
         elif [[ "$role" == "eu_hub" ]]; then
-            echo -e "  Порт моста:           ${CYAN}443/tcp${NC}"
+            local eu_relay_port
+            eu_relay_port="$(get_state_val "relay_port" "443")"
+            [[ "$eu_relay_port" =~ ^[0-9]+$ ]] || eu_relay_port="443"
+            echo -e "  Порт моста:           ${CYAN}${eu_relay_port}/tcp${NC}"
         elif [[ "$role" == "exit_node" ]]; then
             echo -e "  Anti-Abuse:           ${CYAN}$(get_state_val "abuse_protection" "disabled")${NC}"
         fi
