@@ -439,6 +439,15 @@ def main():
     api_rule = {"type": "field", "inboundTag": ["just1k-wl-api-grpc"], "outboundTag": "api"}
 
     if role == "ru_hub":
+        cfg["dns"] = {
+            "tag": "dns-internal",
+            "queryStrategy": "UseIPv4",
+            "servers": [
+                "https+local://77.88.8.8/dns-query",
+                "https+local://77.88.8.1/dns-query",
+                "localhost",
+            ],
+        }
         cfg["routing"]["domainStrategy"] = "AsIs"
         has_vless_tls = mod_on("vless_tls")
         has_xhttp = mod_on("vless_xhttp")
@@ -755,7 +764,8 @@ def main():
                 })
 
         all_client_inbounds = list(dict.fromkeys(std_inbounds + bi_inbounds))
-        rules = [api_rule] + antiabuse_rules() + probe_rules
+        dns_rule = {"type": "field", "inboundTag": ["dns-internal"], "outboundTag": "just1k-wl-direct"}
+        rules = [api_rule, dns_rule] + antiabuse_rules() + probe_rules
         if all_client_inbounds:
             # Строго прямой выход для РФ-трафика (домены РФ + GeoIP RU)
             rules.append(

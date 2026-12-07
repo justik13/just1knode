@@ -1243,12 +1243,15 @@ def _probe_via_socks5_sync(
                     s.close()
 
 
+_BRIDGE_CONFIRM_PROBES_AFTER_FAIL = 2
+
+
 async def _probe_target_with_confirmation(
     socks_port: int,
     tags: list[str],
     probe_urls: list[str],
 ) -> tuple[bool, str, int, int | None, str | None, bool]:
-    """Probe bridge exit candidates and confirm once if an earlier candidate failed."""
+    """Probe bridge exit candidates and confirm twice if an earlier candidate failed."""
     used_tag = tags[0] if tags else ""
     ok = False
     bytes_read = 0
@@ -1282,24 +1285,32 @@ async def _probe_target_with_confirmation(
                 continue
             if not had_failure:
                 return True, used_tag, bytes_read, latency_ms, err_msg, False
-            # Confirm once on the passing target when a prior attempt failed to catch partial packet loss.
-            await asyncio.sleep(0.5)
-            if _is_apply_in_progress():
-                return False, used_tag, 0, None, err_msg, True
-            conf_ok, conf_bytes, conf_lat, conf_err = await asyncio.to_thread(
-                _probe_via_socks5_sync,
-                socks_port,
-                tag,
-                probe_url,
-                BRIDGE_PROBE_MIN_BYTES,
-                BRIDGE_PROBE_TIMEOUT,
-            )
-            if _is_apply_in_progress():
-                return False, used_tag, 0, None, err_msg, True
-            if conf_ok:
-                return True, used_tag, conf_bytes, conf_lat, conf_err, False
-            ok, bytes_read, latency_ms, err_msg = False, conf_bytes, conf_lat, conf_err
+            # Confirm consecutive passes on the winning (tag, url) to filter 50-80% packet loss.
+            confirm_ok = True
+            for _ in range(_BRIDGE_CONFIRM_PROBES_AFTER_FAIL):
+                await asyncio.sleep(0.5)
+                if _is_apply_in_progress():
+                    return False, used_tag, 0, None, err_msg, True
+                conf_ok, conf_bytes, conf_lat, conf_err = await asyncio.to_thread(
+                    _probe_via_socks5_sync,
+                    socks_port,
+                    tag,
+                    probe_url,
+                    BRIDGE_PROBE_MIN_BYTES,
+                    BRIDGE_PROBE_TIMEOUT,
+                )
+                if _is_apply_in_progress():
+                    return False, used_tag, 0, None, err_msg, True
+                bytes_read, latency_ms, err_msg = conf_bytes, conf_lat, conf_err
+                if not conf_ok:
+                    confirm_ok = False
+                    break
+            if confirm_ok:
+                return True, used_tag, bytes_read, latency_ms, err_msg, False
+            ok = False
             had_failure = True
+            # Passing once then failing confirmation on this tag indicates instability; move to next tag.
+            break
 
     return ok, used_tag, bytes_read, latency_ms, err_msg, False
 
