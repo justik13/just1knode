@@ -415,8 +415,8 @@ ensure_xray_api_healthy() {
         return 0
     fi
 
-    # 1. Если служба уже активна (systemd автоматически перезапустил её через PartOf=xray.service),
-    # повторный restart категорически не вызываем, чтобы не провоцировать start-limit-hit.
+    # 1. Если служба уже активна, повторный restart не вызываем (чтобы не провоцировать start-limit-hit),
+    # а сразу пингуем /v1/health для синхронизации эпохи и восстановления клиентов.
     if systemctl is-active --quiet xray-api 2>/dev/null; then
         ping_xray_api_health
         return 0
