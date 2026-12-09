@@ -246,11 +246,6 @@ class EpochManager:
         self._last_starttime = None
         return None, None
 
-    def get_last_known_epoch(self) -> Optional[str]:
-        """Returns the last known persisted epoch, regardless of whether Xray is currently running."""
-        state = self.load_state()
-        return state.get("node_epoch")
-
     @contextmanager
     def _lock_file(self):
         if fcntl is None:

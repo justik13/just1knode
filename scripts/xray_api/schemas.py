@@ -78,10 +78,6 @@ class ClientSyncRequest(BaseModel):
             raise ValueError("Email exceeds maximum allowed length of 254 characters")
         return cleaned
 
-    @property
-    def effective_state(self) -> str:
-        return self.desired_state or "active"
-
     @model_validator(mode="before")
     @classmethod
     def resolve_fields(cls, values: Any) -> Any:
