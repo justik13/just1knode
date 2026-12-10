@@ -763,7 +763,7 @@ def main():
                     balancers.append({
                         "tag": bal_tag,
                         "selector": list(tags),
-                        "strategy": {"type": "leastPing"},
+                        "strategy": {"type": "roundRobin"},
                         "fallbackTag": eff_fallback,
                     })
                     observed_tags.update(tags)
