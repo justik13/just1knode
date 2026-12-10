@@ -1245,12 +1245,12 @@ def _probe_via_socks5_sync(
 _BRIDGE_CONFIRM_PROBES_AFTER_FAIL = 1
 
 
-async def _probe_target_details(
+async def _probe_target_with_confirmation(
     socks_port: int,
     tags: list[str],
     probe_urls: list[str],
-) -> tuple[tuple[bool, str, int, int | None, str | None, bool], Dict[str, Dict[str, Any]]]:
-    """Probe all bridge exit candidates sequentially and collect per-exit status."""
+) -> tuple[bool, str, int, int | None, str | None, bool, Dict[str, Dict[str, Any]]]:
+    """Probe bridge exit candidates sequentially and collect per-exit status."""
     used_tag = tags[0] if tags else ""
     err_msg: str | None = "No probe URL configured"
     exit_probes: Dict[str, Dict[str, Any]] = {}
@@ -1274,55 +1274,15 @@ async def _probe_target_details(
             return False, 0, None, p_err, True
         return p_ok, p_bytes, p_lat, p_err, False
 
-    async def _confirm_if_needed(
-        tag: str, probe_url: str, p_bytes: int, p_lat: int | None, need_confirm: bool
-    ) -> tuple[bool, int, int | None, str | None, bool]:
-        if not need_confirm:
-            return True, p_bytes, p_lat, None, False
-        cur_bytes, cur_lat = p_bytes, p_lat
-        for _ in range(_BRIDGE_CONFIRM_PROBES_AFTER_FAIL):
-            c_ok, c_bytes, c_lat, c_err, interrupted = await _run_probe(
-                tag, probe_url, pause=True
-            )
-            if interrupted:
-                return False, 0, None, c_err, True
-            if not c_ok:
-                return False, 0, None, c_err, False
-            cur_bytes, cur_lat = c_bytes, c_lat
-        return True, cur_bytes, cur_lat, None, False
-
     if not probe_urls or not tags:
-        return (False, used_tag, 0, None, err_msg, False), exit_probes
+        return False, used_tag, 0, None, err_msg, False, exit_probes
 
-    if len(tags) == 1:
-        tag = tags[0]
-        had_failure = False
-        for cand_idx, probe_url in enumerate(probe_urls):
-            p_ok, p_bytes, p_lat, p_err, interrupted = await _run_probe(
-                tag, probe_url, pause=(cand_idx > 0)
-            )
-            if interrupted:
-                return (False, tag, 0, None, p_err, True), exit_probes
-            err_msg = p_err
-            if not p_ok:
-                had_failure = True
-                continue
-            confirmed, p_bytes, p_lat, c_err, interrupted = await _confirm_if_needed(
-                tag, probe_url, p_bytes, p_lat, had_failure
-            )
-            if interrupted:
-                return (False, tag, 0, None, c_err, True), exit_probes
-            if confirmed:
-                exit_probes[tag] = {"ok": True, "latency_ms": p_lat, "error": None}
-                return (True, tag, p_bytes, p_lat, None, False), exit_probes
-            err_msg = c_err
-            had_failure = True
-        exit_probes[tag] = {"ok": False, "latency_ms": None, "error": err_msg}
-        return (False, tag, 0, None, err_msg, False), exit_probes
-
-    # Multiple exit tags share this eu_hub: probe each sequentially so a single broken
-    # exit link is surfaced in per-exit telemetry instead of hidden behind the first pass.
-    probe_candidates = [(tag, probe_urls[idx % len(probe_urls)]) for idx, tag in enumerate(tags)]
+    single_tag = len(tags) == 1
+    probe_candidates = (
+        [(tags[0], url) for url in probe_urls]
+        if single_tag
+        else [(tag, probe_urls[idx % len(probe_urls)]) for idx, tag in enumerate(tags)]
+    )
     winner: tuple[str, int, int | None] | None = None
     had_failure = False
 
@@ -1332,41 +1292,30 @@ async def _probe_target_details(
             tag, probe_url, pause=(cand_idx > 0)
         )
         if interrupted:
-            return (False, tag, 0, None, p_err, True), exit_probes
+            return False, tag, 0, None, p_err, True, exit_probes
+        if p_ok and winner is None and had_failure:
+            for _ in range(_BRIDGE_CONFIRM_PROBES_AFTER_FAIL):
+                p_ok, p_bytes, p_lat, p_err, interrupted = await _run_probe(
+                    tag, probe_url, pause=True
+                )
+                if interrupted:
+                    return False, tag, 0, None, p_err, True, exit_probes
+                if not p_ok:
+                    break
         if not p_ok:
             had_failure = True
             err_msg = p_err
             exit_probes[tag] = {"ok": False, "latency_ms": None, "error": p_err}
             continue
-        confirmed, p_bytes, p_lat, c_err, interrupted = await _confirm_if_needed(
-            tag, probe_url, p_bytes, p_lat, (winner is None and had_failure)
-        )
-        if interrupted:
-            return (False, tag, 0, None, c_err, True), exit_probes
-        if not confirmed:
-            had_failure = True
-            err_msg = c_err
-            exit_probes[tag] = {"ok": False, "latency_ms": None, "error": c_err}
-            continue
         exit_probes[tag] = {"ok": True, "latency_ms": p_lat, "error": None}
-        if winner is None or (
-            p_lat is not None and (winner[2] is None or p_lat < winner[2])
-        ):
+        if winner is None or (p_lat is not None and (winner[2] is None or p_lat < winner[2])):
             winner = (tag, p_bytes, p_lat)
+        if single_tag:
+            break
 
     if winner is not None:
-        return (True, winner[0], winner[1], winner[2], None, False), exit_probes
-    return (False, used_tag, 0, None, err_msg, False), exit_probes
-
-
-async def _probe_target_with_confirmation(
-    socks_port: int,
-    tags: list[str],
-    probe_urls: list[str],
-) -> tuple[bool, str, int, int | None, str | None, bool]:
-    """Probe bridge exit candidates and confirm once if an earlier candidate failed."""
-    summary, _exit_probes = await _probe_target_details(socks_port, tags, probe_urls)
-    return summary
+        return True, winner[0], winner[1], winner[2], None, False, exit_probes
+    return False, used_tag, 0, None, err_msg, False, exit_probes
 
 
 async def _run_bridge_probe_cycle() -> None:
@@ -1405,12 +1354,11 @@ async def _run_bridge_probe_cycle() -> None:
         ip = target["ip"]
         sni = target["sni"]
         tags = list(target.get("tags") or ([target["tag"]] if target.get("tag") else []))
-        summary, exit_probes = await _probe_target_details(
+        ok, used_tag, bytes_read, latency_ms, err_msg, aborted, exit_probes = await _probe_target_with_confirmation(
             socks_port,
             tags,
             BRIDGE_PROBE_URLS,
         )
-        ok, used_tag, bytes_read, latency_ms, err_msg, aborted = summary
         if aborted or _is_apply_in_progress():
             return
         failed_exits = [t for t, info in exit_probes.items() if not info.get("ok")]

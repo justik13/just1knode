@@ -935,7 +935,7 @@ def main():
                     return (
                         f"    location ^~ {clean_p}/ {{\n"
                         f'        set $just1k_bot_upstream "https://{bot_domain}";\n'
-                        "        proxy_pass $just1k_bot_upstream;\n"
+                        "        proxy_pass $just1k_bot_upstream$request_uri;\n"
                         "        proxy_http_version 1.1;\n"
                         "        proxy_ssl_server_name on;\n"
                         f"        proxy_ssl_name {bot_domain};\n"
