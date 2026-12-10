@@ -104,8 +104,15 @@ ensure_nginx_nofile_limits() {
     local systemd_dir="${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}"
     local dropin_dir="${systemd_dir}/nginx.service.d"
     local dropin_file="${dropin_dir}/limits.conf"
-    local desired="[Service]
-LimitNOFILE=65535"
+    local desired="[Unit]
+After=network-online.target nss-lookup.target systemd-resolved.service
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+LimitNOFILE=65535
+Restart=on-failure
+RestartSec=3"
     local changed=0
 
     mkdir -p "$dropin_dir" 2>/dev/null || return 0

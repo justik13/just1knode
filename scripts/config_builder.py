@@ -76,6 +76,25 @@ def clean_code(val, fallback):
     return c or fallback
 
 
+def resolve_nginx_dns_servers(resolv_conf_path="/etc/resolv.conf"):
+    """Collect valid IPv4 nameservers for nginx runtime resolver, defaulting to systemd-resolved stub."""
+    servers = []
+    if resolv_conf_path and os.path.exists(resolv_conf_path):
+        try:
+            with open(resolv_conf_path, "r", encoding="utf-8", errors="replace") as fp:
+                for line in fp:
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith(("#", ";")):
+                        continue
+                    parts = stripped.split()
+                    if len(parts) >= 2 and parts[0] == "nameserver" and is_valid_ipv4(parts[1]):
+                        if parts[1] not in servers:
+                            servers.append(parts[1])
+        except Exception:
+            pass
+    return servers or ["127.0.0.53"]
+
+
 _SAFE_NGINX_PATH_RE = re.compile(r"^/[A-Za-z0-9._/~-]+$")
 
 
@@ -744,7 +763,7 @@ def main():
                     balancers.append({
                         "tag": bal_tag,
                         "selector": list(tags),
-                        "strategy": {"type": "roundRobin"},
+                        "strategy": {"type": "leastPing"},
                         "fallbackTag": eff_fallback,
                     })
                     observed_tags.update(tags)
@@ -915,9 +934,11 @@ def main():
                     clean_p = loc_prefix.rstrip("/") or "/sub"
                     return (
                         f"    location ^~ {clean_p}/ {{\n"
-                        f"        proxy_pass https://{bot_domain}{clean_p}/;\n"
+                        f'        set $just1k_bot_upstream "https://{bot_domain}";\n'
+                        "        proxy_pass $just1k_bot_upstream$request_uri;\n"
                         "        proxy_http_version 1.1;\n"
                         "        proxy_ssl_server_name on;\n"
+                        f"        proxy_ssl_name {bot_domain};\n"
                         f"        proxy_set_header Host {bot_domain};\n"
                         "        proxy_set_header X-Real-IP $just1k_sub_client_ip;\n"
                         "        proxy_set_header X-Forwarded-For $just1k_sub_xff;\n"
@@ -980,6 +1001,13 @@ def main():
                 if isinstance(m_cfg, dict):
                     cdn_doms.append(str(m_cfg.get("cdn_domain") or m_cfg.get("domain") or "").strip())
             srv_names = " ".join([x for x in dict.fromkeys([domain] + cdn_doms) if x and x != "-"]) or (domain or "localhost")
+            resolver_block = ""
+            if bot_domain:
+                dns_list = " ".join(resolve_nginx_dns_servers())
+                resolver_block = (
+                    f"    resolver {dns_list} valid=30s ipv6=off;\n"
+                    "    resolver_timeout 5s;\n"
+                )
             nginx_text = (
                 sub_map_block
                 + catchall_block
@@ -987,6 +1015,7 @@ def main():
                 + listen_block
                 + f"    server_name {srv_names};\n"
                 + "    server_tokens off;\n"
+                + resolver_block
                 + "    client_max_body_size 0;\n"
                 + "    large_client_header_buffers 16 64k;\n"
                 + "    client_header_buffer_size 16k;\n"
