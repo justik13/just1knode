@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -977,8 +978,23 @@ def sync_active_users_with_epoch(current_epoch: Optional[str], *, blocking: bool
         _epoch_sync_lock.release()
 
 
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0 else default
+    except ValueError:
+        return default
+
+
 _BRIDGE_CODE_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
 BRIDGE_PROBE_INTERVAL = float(os.getenv("BRIDGE_PROBE_INTERVAL", "60.0"))
+BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL = max(
+    float(BRIDGE_PROBE_INTERVAL),
+    _parse_positive_float_env("BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL", 1800.0),
+)
 BRIDGE_PROBE_TIMEOUT = float(os.getenv("BRIDGE_PROBE_TIMEOUT", "8.0"))
 BRIDGE_PROBE_MIN_BYTES = int(os.getenv("BRIDGE_PROBE_MIN_BYTES", "36864"))
 BRIDGE_PROBE_URLS = [
@@ -992,6 +1008,15 @@ BRIDGE_PROBE_URLS = [
 
 _bridge_health_lock = threading.Lock()
 _bridge_health_state: Dict[str, Dict[str, Any]] = {}
+_bridge_probe_backoff_state: Dict[str, Dict[str, Any]] = {}
+
+
+def _compute_excluded_bridge_backoff_seconds(fails: int) -> float:
+    """Return exponential probe interval for excluded bridges, capped at max interval."""
+    base = max(5.0, float(BRIDGE_PROBE_INTERVAL))
+    max_delay = max(base, float(BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL))
+    exp = max(0, min(int(fails), 10))
+    return min(max_delay, base * (2 ** exp))
 
 
 def _clean_bridge_code(raw: Any, fallback: str) -> str:
@@ -1058,6 +1083,14 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
             if tag not in configured_tags:
                 continue
             exit_key = _clean_bridge_code(item.get("location_code") or item.get("code"), code)
+            conn_spec = (
+                tag,
+                str(item.get("port") or 443).strip(),
+                str(item.get("transport") or "vision").strip().lower(),
+                str(item.get("xhttp_path") or item.get("path") or "").strip(),
+                str(item.get("fp") or item.get("bridge_fp") or "").strip().lower(),
+                str(item.get("uuid") or "").strip().lower(),
+            )
             entry = targets_by_ip.get(ip)
             if entry is None:
                 targets_by_ip[ip] = {
@@ -1066,6 +1099,7 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
                     "tag": tag,
                     "tags": [tag],
                     "_exit_keys": {exit_key},
+                    "_conn_specs": [conn_spec],
                 }
             elif (
                 tag not in entry["tags"]
@@ -1073,6 +1107,7 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
             ):
                 entry["tags"].append(tag)
                 entry["_exit_keys"].add(exit_key)
+                entry["_conn_specs"].append(conn_spec)
 
     std_cfg = links.get("standard") if isinstance(links.get("standard"), dict) else {}
     bi_cfg = links.get("bi") if isinstance(links.get("bi"), dict) else {}
@@ -1082,6 +1117,11 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
     targets: list[Dict[str, Any]] = []
     for entry in targets_by_ip.values():
         entry.pop("_exit_keys", None)
+        conn_specs = tuple(entry.pop("_conn_specs", ()))
+        entry["probe_only"] = bool(entry["tags"]) and all(
+            t.startswith("bridge-probe-") for t in entry["tags"]
+        )
+        entry["conn_sig"] = (entry["sni"], conn_specs)
         targets.append(entry)
     return targets
 
@@ -1319,6 +1359,7 @@ async def _probe_target_with_confirmation(
 
 
 async def _run_bridge_probe_cycle() -> None:
+    cycle_started_mono = time.monotonic()
     if _is_apply_in_progress():
         return
     node_meta = get_node_state_metadata()
@@ -1332,28 +1373,43 @@ async def _run_bridge_probe_cycle() -> None:
         return
     links_ips = _collect_links_bridge_ips(links)
     targets = _collect_ru_hub_probe_targets(links, configured_tags)
-    if not targets:
-        with _bridge_health_lock:
-            for stale_ip in list(_bridge_health_state.keys()):
-                if stale_ip not in links_ips:
-                    _bridge_health_state.pop(stale_ip, None)
-        return
-
     keep_ips = {t["ip"] for t in targets} | links_ips
     with _bridge_health_lock:
-        for stale_ip in list(_bridge_health_state.keys()):
-            if stale_ip not in keep_ips:
-                _bridge_health_state.pop(stale_ip, None)
+        for state_map in (_bridge_health_state, _bridge_probe_backoff_state):
+            for stale_ip in list(state_map.keys()):
+                if stale_ip not in keep_ips:
+                    state_map.pop(stale_ip, None)
+    if not targets:
+        return
 
-    for idx, target in enumerate(targets):
-        if idx > 0:
-            # Strict sequential spacing to avoid triggering TSPU TLS concurrency policing
-            await asyncio.sleep(1.5)
+    probed_any = False
+    for target in targets:
         if _is_apply_in_progress():
             return
         ip = target["ip"]
         sni = target["sni"]
         tags = list(target.get("tags") or ([target["tag"]] if target.get("tag") else []))
+        probe_only = bool(target.get("probe_only"))
+        target_sig = target.get("conn_sig") or (sni, tuple(tags))
+
+        if probe_only:
+            with _bridge_health_lock:
+                b_state = _bridge_probe_backoff_state.get(ip)
+                if b_state and b_state.get("sig") == target_sig:
+                    if time.monotonic() < float(b_state.get("next_probe_at", 0.0)):
+                        continue
+                elif b_state:
+                    _bridge_probe_backoff_state.pop(ip, None)
+        else:
+            with _bridge_health_lock:
+                _bridge_probe_backoff_state.pop(ip, None)
+
+        if probed_any:
+            # Strict sequential spacing to avoid triggering TSPU TLS concurrency policing
+            await asyncio.sleep(1.5)
+        if _is_apply_in_progress():
+            return
+        probed_any = True
         ok, used_tag, bytes_read, latency_ms, err_msg, aborted, exit_probes = await _probe_target_with_confirmation(
             socks_port,
             tags,
@@ -1377,9 +1433,25 @@ async def _run_bridge_probe_cycle() -> None:
             if ok:
                 fails = 0
                 succs = int(prev.get("consecutive_successes", 0)) + 1
+                _bridge_probe_backoff_state.pop(ip, None)
             else:
                 fails = int(prev.get("consecutive_fails", 0)) + 1
                 succs = 0
+                if probe_only:
+                    prev_b = _bridge_probe_backoff_state.get(ip)
+                    probe_fails = (
+                        int(prev_b.get("fails", 0)) + 1
+                        if (prev_b and prev_b.get("sig") == target_sig)
+                        else 1
+                    )
+                    base = max(5.0, float(BRIDGE_PROBE_INTERVAL))
+                    tolerance = min(5.0, max(1.0, base * 0.1))
+                    delay = _compute_excluded_bridge_backoff_seconds(probe_fails)
+                    _bridge_probe_backoff_state[ip] = {
+                        "fails": probe_fails,
+                        "next_probe_at": cycle_started_mono + delay - tolerance,
+                        "sig": target_sig,
+                    }
             _bridge_health_state[ip] = {
                 "ip": ip,
                 "sni": sni,
