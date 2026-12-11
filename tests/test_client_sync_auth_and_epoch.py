@@ -297,3 +297,23 @@ def test_real_epoch_manager_and_durable_idempotency_store(
     assert store2["op-1"]["verified_epoch"] == ep2
     assert store2.pop("op-1")["client_id"] == uid
     assert "op-1" not in store2
+
+
+def test_client_sync_request_real_pydantic_validation() -> None:
+    schemas_mod = _load_real_module("xray_api_real_schemas_for_sync", "schemas.py")
+    cls = schemas_mod.ClientSyncRequest
+
+    raw_uid = str(uuid.uuid4()).upper()
+    valid = cls(uuid=raw_uid, is_active=False, service="white_internet", email="user@example.test")
+    assert valid.client_id == raw_uid.lower()
+    assert valid.desired_state == "disabled"
+    assert valid.service == "white_internet"
+
+    with pytest.raises(ValueError, match="Invalid UUID"):
+        cls(client_id="not-a-uuid", desired_state="active")
+
+    with pytest.raises(ValueError, match=">>>"):
+        cls(client_id=raw_uid, email="bad>>>email")
+
+    with pytest.raises(ValueError, match="Invalid service"):
+        cls(client_id=raw_uid, service="wireguard")
