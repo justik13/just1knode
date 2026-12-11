@@ -27,10 +27,11 @@ def _ensure_stub_modules() -> None:
         fastapi_stub = types.ModuleType("fastapi")
 
         class HTTPException(Exception):
-            def __init__(self, status_code: int, detail: Any = None):
+            def __init__(self, status_code: int, detail: Any = None, headers: Any = None):
                 super().__init__(str(detail))
                 self.status_code = status_code
                 self.detail = detail
+                self.headers = headers
 
         class FastAPI:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -53,6 +54,7 @@ def _ensure_stub_modules() -> None:
             HTTP_409_CONFLICT = 409
             HTTP_412_PRECONDITION_FAILED = 412
             HTTP_422_UNPROCESSABLE_ENTITY = 422
+            HTTP_429_TOO_MANY_REQUESTS = 429
             HTTP_500_INTERNAL_SERVER_ERROR = 500
             HTTP_502_BAD_GATEWAY = 502
             HTTP_503_SERVICE_UNAVAILABLE = 503
@@ -83,6 +85,7 @@ def _ensure_stub_modules() -> None:
         class ClientSyncRequest(_Base):
             def __init__(self, **kwargs: Any) -> None:
                 defaults = {
+                    "client_id": None,
                     "uuid": "",
                     "desired_state": None,
                     "is_active": None,
@@ -93,6 +96,10 @@ def _ensure_stub_modules() -> None:
                     "idempotency_key": None,
                 }
                 defaults.update(kwargs)
+                if not defaults["client_id"] and defaults["uuid"]:
+                    defaults["client_id"] = defaults["uuid"]
+                elif not defaults["uuid"] and defaults["client_id"]:
+                    defaults["uuid"] = defaults["client_id"]
                 super().__init__(**defaults)
 
         class ClientBatchSyncRequest(_Base):
