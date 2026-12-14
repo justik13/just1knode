@@ -990,12 +990,12 @@ def _parse_positive_float_env(name: str, default: float) -> float:
 
 
 _BRIDGE_CODE_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
-BRIDGE_PROBE_INTERVAL = float(os.getenv("BRIDGE_PROBE_INTERVAL", "60.0"))
+BRIDGE_PROBE_INTERVAL = _parse_positive_float_env("BRIDGE_PROBE_INTERVAL", 60.0)
 BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL = max(
     float(BRIDGE_PROBE_INTERVAL),
     _parse_positive_float_env("BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL", 1800.0),
 )
-BRIDGE_PROBE_TIMEOUT = float(os.getenv("BRIDGE_PROBE_TIMEOUT", "8.0"))
+BRIDGE_PROBE_TIMEOUT = _parse_positive_float_env("BRIDGE_PROBE_TIMEOUT", 8.0)
 BRIDGE_PROBE_MIN_BYTES = int(os.getenv("BRIDGE_PROBE_MIN_BYTES", "36864"))
 BRIDGE_PROBE_URLS = [
     u.strip()
@@ -1318,40 +1318,48 @@ async def _probe_target_with_confirmation(
         return False, used_tag, 0, None, err_msg, False, exit_probes
 
     single_tag = len(tags) == 1
-    probe_candidates = (
-        [(tags[0], url) for url in probe_urls]
-        if single_tag
-        else [(tag, probe_urls[idx % len(probe_urls)]) for idx, tag in enumerate(tags)]
-    )
     winner: tuple[str, int, int | None] | None = None
     had_failure = False
+    probe_seq = 0
 
-    for cand_idx, (tag, probe_url) in enumerate(probe_candidates):
+    for tag_idx, tag in enumerate(tags):
         used_tag = tag
-        p_ok, p_bytes, p_lat, p_err, interrupted = await _run_probe(
-            tag, probe_url, pause=(cand_idx > 0)
-        )
-        if interrupted:
-            return False, tag, 0, None, p_err, True, exit_probes
-        if p_ok and winner is None and had_failure:
-            for _ in range(_BRIDGE_CONFIRM_PROBES_AFTER_FAIL):
-                p_ok, p_bytes, p_lat, p_err, interrupted = await _run_probe(
-                    tag, probe_url, pause=True
-                )
-                if interrupted:
-                    return False, tag, 0, None, p_err, True, exit_probes
-                if not p_ok:
-                    break
-        if not p_ok:
+        start_idx = tag_idx % len(probe_urls)
+        tag_ok = False
+        tag_err: str | None = None
+        for url_step in range(len(probe_urls)):
+            probe_url = probe_urls[(start_idx + url_step) % len(probe_urls)]
+            pause = probe_seq > 0
+            probe_seq += 1
+            p_ok, p_bytes, p_lat, p_err, interrupted = await _run_probe(
+                tag, probe_url, pause=pause
+            )
+            if interrupted:
+                return False, tag, 0, None, p_err, True, exit_probes
+            if p_ok and winner is None and had_failure:
+                for _ in range(_BRIDGE_CONFIRM_PROBES_AFTER_FAIL):
+                    p_ok, p_bytes, p_lat, p_err, interrupted = await _run_probe(
+                        tag, probe_url, pause=True
+                    )
+                    if interrupted:
+                        return False, tag, 0, None, p_err, True, exit_probes
+                    if not p_ok:
+                        break
+            if p_ok:
+                exit_probes[tag] = {"ok": True, "latency_ms": p_lat, "error": None}
+                if winner is None or (p_lat is not None and (winner[2] is None or p_lat < winner[2])):
+                    winner = (tag, p_bytes, p_lat)
+                tag_ok = True
+                break
+            tag_err = p_err
             had_failure = True
-            err_msg = p_err
-            exit_probes[tag] = {"ok": False, "latency_ms": None, "error": p_err}
-            continue
-        exit_probes[tag] = {"ok": True, "latency_ms": p_lat, "error": None}
-        if winner is None or (p_lat is not None and (winner[2] is None or p_lat < winner[2])):
-            winner = (tag, p_bytes, p_lat)
-        if single_tag:
-            break
+
+        if tag_ok:
+            if single_tag:
+                break
+        else:
+            err_msg = tag_err
+            exit_probes[tag] = {"ok": False, "latency_ms": None, "error": tag_err}
 
     if winner is not None:
         return True, winner[0], winner[1], winner[2], None, False, exit_probes
@@ -1487,7 +1495,7 @@ async def _bridge_probe_loop() -> None:
         await asyncio.sleep(max(5.0, float(BRIDGE_PROBE_INTERVAL) - elapsed))
 
 
-EPOCH_WATCHER_INTERVAL = float(os.getenv("EPOCH_WATCHER_INTERVAL", "15.0"))
+EPOCH_WATCHER_INTERVAL = _parse_positive_float_env("EPOCH_WATCHER_INTERVAL", 15.0)
 
 
 async def _epoch_watcher_loop() -> None:
@@ -1500,11 +1508,15 @@ async def _epoch_watcher_loop() -> None:
             if epoch_manager is not None and not _is_apply_in_progress():
                 running_epoch = epoch_manager.get_current_running_epoch()
                 if running_epoch and grpc_client._active_users_epoch != running_epoch:
-                    await asyncio.to_thread(
-                        sync_active_users_with_epoch,
-                        running_epoch,
-                        blocking=False,
-                    )
+                    async with _state_mutation_lock:
+                        if not _is_apply_in_progress():
+                            running_epoch = epoch_manager.get_current_running_epoch()
+                            if running_epoch and grpc_client._active_users_epoch != running_epoch:
+                                await asyncio.to_thread(
+                                    sync_active_users_with_epoch,
+                                    running_epoch,
+                                    blocking=False,
+                                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -3174,8 +3186,5 @@ async def get_clients_inventory(
     Returns verified observed runtime inventory directly from Xray memory across all managed inbounds.
     """
     return await asyncio.to_thread(_get_clients_inventory_sync, req)
-
-
-
 
 
