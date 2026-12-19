@@ -1442,7 +1442,8 @@ _BRIDGE_CONFIRM_PROBES_AFTER_FAIL = 1
 _DETERMINISTIC_SOCKS5_ERROR_PREFIXES = (
     "SOCKS5 auth method rejected",
     "SOCKS5 auth failed",
-    "SOCKS5 connect error",
+    "SOCKS5 connect error code 7",
+    "SOCKS5 connect error code 8",
     "Unexpected EOF during SOCKS5 handshake",
 )
 
@@ -2882,6 +2883,15 @@ def _batch_sync_clients_sync(
     try:
         for idx, item in enumerate(req.clients):
             if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                if idx == 0:
+                    logger.warning(
+                        "Batch sync deadline exceeded before processing any of %d clients",
+                        len(req.clients),
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Batch sync deadline exceeded before start",
+                    )
                 for rem_item in req.clients[idx:]:
                     try:
                         rem_key = str(uuid_lib.UUID((rem_item.uuid or "").strip())).lower()
@@ -2981,11 +2991,14 @@ def _batch_sync_clients_sync(
                                     disk_ver = disk_svc.get("version")
                                 else:
                                     disk_tomb = top_tomb if not svc_states else False
-                                    disk_ver = None
+                                    disk_ver = disk_entry.get("version") if (not svc_states and top_tomb) else None
                             else:
                                 disk_tomb = top_tomb
                                 disk_ver = disk_entry.get("version")
-                            if disk_tomb or (ver is not None and disk_ver is not None and disk_ver > ver):
+                            if (
+                                (disk_tomb and (ver is None or disk_ver is None or ver <= disk_ver))
+                                or (ver is not None and disk_ver is not None and disk_ver > ver)
+                            ):
                                 continue
                         client_store._mutate_entry(
                             entries, c_uid, active=is_act, version=ver, email=em, service=svc
@@ -3150,7 +3163,7 @@ def _sync_client_unlocked_sync(
                         else ("active" if svc_meta.get("is_active") else "disabled")
                     )
                 else:
-                    curr_ver = None
+                    curr_ver = curr_entry.get("version") if (not service_states and top_tombstone) else None
                     is_tombstone = top_tombstone if not service_states else False
                     curr_state = "disabled"
             else:
@@ -3217,13 +3230,15 @@ def _sync_client_unlocked_sync(
                 )
 
             # Strict Monotonic Version Fencing (prevents delayed stale requests from reactivating revoked clients)
-            if curr_ver is not None and (
-                req.version < curr_ver
-                or (req.version == curr_ver and desired_state != curr_state)
-                or (is_tombstone and req.version <= curr_ver)
+            if (is_tombstone and (curr_ver is None or req.version <= curr_ver)) or (
+                curr_ver is not None
+                and (
+                    req.version < curr_ver
+                    or (req.version == curr_ver and desired_state != curr_state)
+                )
             ):
                 logger.warning(
-                    "Stale or conflicting sync request for %s (%s): incoming version %d <= stored version %d (curr_state=%s, desired_state=%s, tombstone=%s). Fencing.",
+                    "Stale or conflicting sync request for %s (%s): incoming version %d <= stored version %s (curr_state=%s, desired_state=%s, tombstone=%s). Fencing.",
                     _mask_uuid(client_uuid),
                     effective_service,
                     req.version,
@@ -3458,10 +3473,12 @@ def _inventory_entry_version(
     service_states = stored_entry.get("service_states")
     raw_ver: Any = None
     if eff_service:
-        if isinstance(service_states, dict) and service_states:
+        if isinstance(service_states, dict):
             svc_meta = _lookup_service_state(service_states, eff_service)
             if isinstance(svc_meta, dict):
                 raw_ver = svc_meta.get("version")
+            elif not service_states and bool(stored_entry.get("tombstone", False)):
+                raw_ver = stored_entry.get("version")
         elif (
             stored_entry.get("service")
             and client_store.canonicalize_service(str(stored_entry.get("service"))) == eff_service
