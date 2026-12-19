@@ -978,6 +978,42 @@ def sync_active_users_with_epoch(current_epoch: Optional[str], *, blocking: bool
         _epoch_sync_lock.release()
 
 
+_state_mutation_lock = asyncio.Lock()
+_batch_sync_lock = _state_mutation_lock
+
+
+def _resolve_current_epoch_sync() -> Optional[str]:
+    """Resolve current running Xray epoch, falling back to persisted epoch state."""
+    current_epoch = epoch_manager.get_current_running_epoch() if epoch_manager else None
+    if not current_epoch and epoch_manager:
+        current_epoch = epoch_manager.load_state().get("node_epoch")
+    return current_epoch
+
+
+@asynccontextmanager
+async def _try_state_mutation_lock(*, timeout: float = 0.0):
+    """Try to acquire _state_mutation_lock without indefinite blocking.
+
+    Yields True when acquired (releasing on exit) or False when busy/timed out.
+    """
+    wait_sec = max(0.0, float(timeout))
+    if wait_sec <= 0.0 and _state_mutation_lock.locked():
+        yield False
+        return
+    acquired = False
+    try:
+        async with asyncio.timeout(wait_sec):
+            await _state_mutation_lock.acquire()
+            acquired = True
+    except TimeoutError:
+        acquired = False
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            _state_mutation_lock.release()
+
+
 def _parse_positive_float_env(name: str, default: float) -> float:
     raw = (os.getenv(name) or "").strip()
     if not raw:
@@ -989,6 +1025,17 @@ def _parse_positive_float_env(name: str, default: float) -> float:
         return default
 
 
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 _BRIDGE_CODE_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
 BRIDGE_PROBE_INTERVAL = _parse_positive_float_env("BRIDGE_PROBE_INTERVAL", 60.0)
 BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL = max(
@@ -996,7 +1043,7 @@ BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL = max(
     _parse_positive_float_env("BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL", 1800.0),
 )
 BRIDGE_PROBE_TIMEOUT = _parse_positive_float_env("BRIDGE_PROBE_TIMEOUT", 8.0)
-BRIDGE_PROBE_MIN_BYTES = int(os.getenv("BRIDGE_PROBE_MIN_BYTES", "36864"))
+BRIDGE_PROBE_MIN_BYTES = _parse_positive_int_env("BRIDGE_PROBE_MIN_BYTES", 36864)
 BRIDGE_PROBE_URLS = [
     u.strip()
     for u in os.getenv(
@@ -1506,11 +1553,13 @@ async def _epoch_watcher_loop() -> None:
     while True:
         try:
             if epoch_manager is not None and not _is_apply_in_progress():
-                running_epoch = epoch_manager.get_current_running_epoch()
+                running_epoch = await asyncio.to_thread(epoch_manager.get_current_running_epoch)
                 if running_epoch and grpc_client._active_users_epoch != running_epoch:
                     async with _state_mutation_lock:
                         if not _is_apply_in_progress():
-                            running_epoch = epoch_manager.get_current_running_epoch()
+                            running_epoch = await asyncio.to_thread(
+                                epoch_manager.get_current_running_epoch
+                            )
                             if running_epoch and grpc_client._active_users_epoch != running_epoch:
                                 await asyncio.to_thread(
                                     sync_active_users_with_epoch,
@@ -1537,11 +1586,11 @@ async def lifespan(_app: FastAPI):
     try:
         retries = 5
         while retries > 0:
-            if grpc_client.is_healthy():
-                current_epoch = epoch_manager.get_current_running_epoch() if epoch_manager else None
-                if not current_epoch and epoch_manager:
-                    current_epoch = epoch_manager.load_state().get("node_epoch")
-                sync_active_users_with_epoch(current_epoch)
+            if await asyncio.to_thread(grpc_client.is_healthy):
+                async with _state_mutation_lock:
+                    current_epoch = await asyncio.to_thread(_resolve_current_epoch_sync)
+                    if current_epoch:
+                        await asyncio.to_thread(sync_active_users_with_epoch, current_epoch)
                 break
             retries -= 1
             if retries > 0:
@@ -1555,14 +1604,19 @@ async def lifespan(_app: FastAPI):
                 while True:
                     await asyncio.sleep(5)
                     try:
-                        if grpc_client.is_healthy():
-                            curr_epoch = epoch_manager.get_current_running_epoch() if epoch_manager else None
-                            if not curr_epoch and epoch_manager:
-                                curr_epoch = epoch_manager.load_state().get("node_epoch")
-                            sync_active_users_with_epoch(curr_epoch)
+                        if not await asyncio.to_thread(grpc_client.is_healthy):
+                            continue
+                        async with _state_mutation_lock:
+                            curr_epoch = await asyncio.to_thread(_resolve_current_epoch_sync)
+                            if not curr_epoch:
+                                continue
+                            if grpc_client._active_users_epoch != curr_epoch:
+                                await asyncio.to_thread(sync_active_users_with_epoch, curr_epoch)
                             if grpc_client._active_users_epoch == curr_epoch:
                                 logger.info("Background startup client restoration succeeded.")
                                 break
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as exc:
                         logger.debug("Background startup retry attempt failed: %s", exc)
 
@@ -1721,15 +1775,7 @@ def get_node_state_metadata() -> Dict[str, Any]:
     return {}
 
 
-# Endpoints
-@app.get("/healthz")
-@app.get("/health")
-def healthcheck(response: Response) -> Dict[str, Any]:
-    """
-    Lightweight liveness and readiness probe for external monitoring (e.g. Uptime Kuma, Prometheus, Consul).
-    Does not require an API key and does not expose confidential node metadata or client lists.
-    Fail-closed: returns HTTP 200 when Xray core is running, gRPC responds, and active users epoch matches, or HTTP 503 otherwise.
-    """
+def _probe_healthz_status_sync() -> tuple[bool, bool, Optional[str]]:
     grpc_ok = grpc_client.is_healthy()
     pid, starttime, boot_id, running_epoch = (
         epoch_manager.get_process_and_epoch() if epoch_manager else (None, None, None, None)
@@ -1741,11 +1787,28 @@ def healthcheck(response: Response) -> Dict[str, Any]:
         and starttime is not None
         and boot_id is not None
     )
+    return bool(grpc_ok), is_running, running_epoch
+
+
+# Endpoints
+@app.get("/healthz")
+@app.get("/health")
+async def healthcheck(response: Response) -> Dict[str, Any]:
+    """
+    Lightweight liveness and readiness probe for external monitoring (e.g. Uptime Kuma, Prometheus, Consul).
+    Does not require an API key and does not expose confidential node metadata or client lists.
+    Fail-closed: returns HTTP 200 when Xray core is running, gRPC responds, and active users epoch matches, or HTTP 503 otherwise.
+    """
+    grpc_ok, is_running, running_epoch = await asyncio.to_thread(_probe_healthz_status_sync)
     if is_running and running_epoch and grpc_client._active_users_epoch != running_epoch:
-        try:
-            sync_active_users_with_epoch(running_epoch, blocking=False)
-        except Exception as e:
-            logger.error("Healthcheck epoch sync failed: %s", e)
+        async with _try_state_mutation_lock(timeout=0.0) as acquired:
+            if acquired and grpc_client._active_users_epoch != running_epoch:
+                try:
+                    await asyncio.to_thread(
+                        sync_active_users_with_epoch, running_epoch, blocking=False
+                    )
+                except Exception as e:
+                    logger.error("Healthcheck epoch sync failed: %s", e)
     epoch_synced = True
     if running_epoch and grpc_client._active_users_epoch != running_epoch:
         epoch_synced = False
@@ -2032,12 +2095,20 @@ def _build_node_status_payload(
     return payload
 
 
-@app.get("/v1/health")
-def get_health(response: Response, _: bool = Depends(verify_api_key)) -> Dict[str, Any]:
-    """
-    Checks service health, Xray core gRPC connectivity, active inbounds, relays, and synchronization status.
-    Fail-closed: returns HTTP 503 if Xray is not running, gRPC is down, or /proc process inspection fails.
-    """
+_V1_HEALTH_LOCK_WAIT_SEC = 2.0
+
+
+def _probe_v1_health_pre_sync() -> tuple[
+    bool,
+    int,
+    List[str],
+    List[str],
+    Optional[int],
+    Optional[int],
+    Optional[str],
+    Optional[str],
+    bool,
+]:
     grpc_ok = grpc_client.is_healthy()
     store_corrupted = False
     try:
@@ -2103,15 +2174,30 @@ def get_health(response: Response, _: bool = Depends(verify_api_key)) -> Dict[st
         and starttime is not None
         and boot_id is not None
     )
+    return (
+        bool(grpc_ok),
+        len(active_clients),
+        detected_services,
+        capabilities,
+        pid,
+        starttime,
+        boot_id,
+        running_epoch,
+        is_running,
+    )
 
-    if not is_running:
-        running_epoch = None
-        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-    elif running_epoch:
-        sync_active_users_with_epoch(running_epoch)
-        if grpc_client._active_users_epoch != running_epoch:
-            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
+def _build_v1_health_payload_sync(
+    *,
+    is_running: bool,
+    grpc_ok: bool,
+    active_clients_count: int,
+    services: List[str],
+    capabilities: List[str],
+    running_epoch: Optional[str],
+    boot_id: Optional[str],
+    starttime: Optional[int],
+) -> Dict[str, Any]:
     disk_usage_info: Dict[str, Any] = {}
     try:
         total, used, free = shutil.disk_usage("/")
@@ -2129,8 +2215,8 @@ def get_health(response: Response, _: bool = Depends(verify_api_key)) -> Dict[st
     return _build_node_status_payload(
         is_running=is_running,
         grpc_ok=grpc_ok,
-        active_clients_count=len(active_clients),
-        services=detected_services,
+        active_clients_count=active_clients_count,
+        services=services,
         capabilities=capabilities,
         running_epoch=running_epoch if is_running else None,
         boot_id=boot_id if is_running else None,
@@ -2138,6 +2224,51 @@ def get_health(response: Response, _: bool = Depends(verify_api_key)) -> Dict[st
         disk_usage_info=disk_usage_info,
         system_load_info=system_load_info,
         include_health_fields=True,
+    )
+
+
+@app.get("/v1/health")
+async def get_health(response: Response, _: bool = Depends(verify_api_key)) -> Dict[str, Any]:
+    """
+    Checks service health, Xray core gRPC connectivity, active inbounds, relays, and synchronization status.
+    Fail-closed: returns HTTP 503 if Xray is not running, gRPC is down, or /proc process inspection fails.
+    """
+    (
+        grpc_ok,
+        active_clients_count,
+        detected_services,
+        capabilities,
+        _pid,
+        starttime,
+        boot_id,
+        running_epoch,
+        is_running,
+    ) = await asyncio.to_thread(_probe_v1_health_pre_sync)
+
+    if not is_running:
+        running_epoch = None
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    elif running_epoch:
+        if grpc_client._active_users_epoch != running_epoch:
+            async with _try_state_mutation_lock(timeout=_V1_HEALTH_LOCK_WAIT_SEC) as acquired:
+                if acquired and grpc_client._active_users_epoch != running_epoch:
+                    try:
+                        await asyncio.to_thread(sync_active_users_with_epoch, running_epoch)
+                    except Exception as e:
+                        logger.error("v1/health epoch sync failed: %s", e)
+        if grpc_client._active_users_epoch != running_epoch:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+
+    return await asyncio.to_thread(
+        _build_v1_health_payload_sync,
+        is_running=is_running,
+        grpc_ok=grpc_ok,
+        active_clients_count=active_clients_count,
+        services=detected_services,
+        capabilities=capabilities,
+        running_epoch=running_epoch,
+        boot_id=boot_id,
+        starttime=starttime,
     )
 
 
@@ -2348,6 +2479,9 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
     )
 
 
+_UNSET = object()
+
+
 def _sync_client_cached_lookup_sync(
     req: ClientSyncRequest, client_uuid: str, desired_state: str
 ) -> Optional[Dict[str, Any]]:
@@ -2355,9 +2489,7 @@ def _sync_client_cached_lookup_sync(
     if cached is None:
         return None
     cached_epoch = cached.get("verified_epoch")
-    current_epoch = epoch_manager.get_current_running_epoch() if epoch_manager else None
-    if not current_epoch and epoch_manager:
-        current_epoch = epoch_manager.load_state().get("node_epoch")
+    current_epoch = _resolve_current_epoch_sync()
 
     effective_svc = resolve_effective_service(req.service)
     client_id_matches = cached.get("client_id") == client_uuid
@@ -2378,27 +2510,30 @@ def _sync_client_cached_lookup_sync(
         and (not req.expected_node_epoch or cached_epoch == req.expected_node_epoch)
     )
 
+    stored_entry: Optional[Dict[str, Any]] = None
+    is_fenced_cached = bool(cached.get("fenced")) or cached.get("result") == "already_newer"
+    want_active = desired_state == "active"
+
     if epoch_valid:
         try:
             entries = client_store.load_client_entries()
             stored_entry = entries.get(client_uuid)
-            if stored_entry:
-                svc_states = stored_entry.get("service_states") or {}
-                svc_state = svc_states.get(effective_svc) if effective_svc else None
-                stored_tombstone = stored_entry.get("tombstone", False) or (
-                    svc_state.get("tombstone", False) if svc_state else False
-                )
-                stored_ver = (
-                    svc_state.get("version")
-                    if (svc_state and svc_state.get("version") is not None)
-                    else stored_entry.get("version")
-                )
-                stored_active = (
-                    svc_state.get("is_active")
-                    if (svc_state and svc_state.get("is_active") is not None)
-                    else stored_entry.get("is_active")
-                )
-                want_active = desired_state == "active"
+            if isinstance(stored_entry, dict):
+                raw_svc_states = stored_entry.get("service_states")
+                if isinstance(raw_svc_states, dict) and raw_svc_states:
+                    svc_state = raw_svc_states.get(effective_svc) if effective_svc else None
+                    if isinstance(svc_state, dict):
+                        stored_tombstone = bool(svc_state.get("tombstone", False))
+                        stored_ver = svc_state.get("version")
+                        stored_active = svc_state.get("is_active")
+                    else:
+                        stored_tombstone = False
+                        stored_ver = None
+                        stored_active = None
+                else:
+                    stored_tombstone = bool(stored_entry.get("tombstone", False))
+                    stored_ver = stored_entry.get("version")
+                    stored_active = stored_entry.get("is_active")
                 if (
                     stored_tombstone
                     or (
@@ -2407,17 +2542,87 @@ def _sync_client_cached_lookup_sync(
                         and stored_ver > req.version
                     )
                     or (stored_active is not None and bool(stored_active) != want_active)
+                    or (not is_fenced_cached and want_active and stored_active is not True)
                 ):
                     logger.info(
-                        "Cached idempotent op for key %s invalidated by client_store (tombstone=%s, stored_ver=%s, req_ver=%s)",
+                        "Cached idempotent op for key %s invalidated by client_store (tombstone=%s, stored_ver=%s, req_ver=%s, stored_active=%s)",
                         req.idempotency_key,
                         stored_tombstone,
                         stored_ver,
                         req.version,
+                        stored_active,
                     )
                     epoch_valid = False
+            elif not is_fenced_cached and want_active:
+                logger.info(
+                    "Cached idempotent op for key %s invalidated: client %s missing from client_store",
+                    req.idempotency_key,
+                    _mask_uuid(client_uuid),
+                )
+                epoch_valid = False
         except Exception as e:
             logger.warning("Could not verify client_store for cached key %s: %s", req.idempotency_key, e)
+            epoch_valid = False
+
+    if epoch_valid and not is_fenced_cached:
+        node_meta = get_node_state_metadata()
+        node_role = str(node_meta.get("role") or "").strip().lower()
+        if node_role not in ("eu_hub", "exit_node"):
+            active_users_epoch = getattr(grpc_client, "_active_users_epoch", _UNSET)
+            target_inbounds = get_target_inbounds(service=effective_svc)
+            if active_users_epoch is not _UNSET and active_users_epoch != current_epoch:
+                logger.info(
+                    "Cached idempotent op for key %s invalidated: Xray RAM epoch %s != current %s",
+                    req.idempotency_key,
+                    active_users_epoch,
+                    current_epoch,
+                )
+                epoch_valid = False
+            elif not target_inbounds:
+                logger.info(
+                    "Cached idempotent op for key %s invalidated: no managed target inbounds for service %s",
+                    req.idempotency_key,
+                    effective_svc,
+                )
+                epoch_valid = False
+            else:
+                req_email = getattr(req, "email", None)
+                inbounds_healthy = True
+                for tag in target_inbounds:
+                    try:
+                        em = _xray_email_for_inbound(
+                            client_uuid,
+                            tag,
+                            effective_svc,
+                            explicit_email=req_email,
+                            stored_entry=stored_entry,
+                        )
+                        if want_active:
+                            if not grpc_client.probe_user_presence(tag, client_uuid, email=em):
+                                inbounds_healthy = False
+                                break
+                        else:
+                            if not grpc_client.verify_user_absent(tag, client_uuid, email=em):
+                                inbounds_healthy = False
+                                break
+                    except Exception as e:
+                        logger.warning(
+                            "Could not verify Xray RAM state for cached key %s on inbound %s: %s",
+                            req.idempotency_key,
+                            tag,
+                            e,
+                        )
+                        inbounds_healthy = False
+                        break
+                if not inbounds_healthy:
+                    logger.info(
+                        "Cached idempotent op for key %s (%s) drifted from Xray RAM for state %s across %s. Evicting and re-executing.",
+                        req.idempotency_key,
+                        _mask_uuid(client_uuid),
+                        desired_state,
+                        target_inbounds,
+                    )
+                    epoch_valid = False
 
     if epoch_valid:
         logger.info("Returning cached durable operation for key %s", req.idempotency_key)
@@ -2448,21 +2653,16 @@ async def sync_client(req: ClientSyncRequest, _: bool = Depends(verify_api_key))
     # Durable idempotency check with concurrency serialization
     if req.idempotency_key:
         op_lock = await _get_inflight_op_lock(req.idempotency_key)
-        async with op_lock:
+        async with op_lock, _state_mutation_lock:
             cached_resp = await asyncio.to_thread(
                 _sync_client_cached_lookup_sync, req, client_uuid, desired_state
             )
             if cached_resp is not None:
                 return cached_resp
-            async with _state_mutation_lock:
-                return await _sync_client_internal(req, client_uuid, desired_state)
+            return await _sync_client_internal(req, client_uuid, desired_state)
 
     async with _state_mutation_lock:
         return await _sync_client_internal(req, client_uuid, desired_state)
-
-
-_state_mutation_lock = asyncio.Lock()
-_batch_sync_lock = _state_mutation_lock
 
 
 def _batch_sync_clients_sync(req: ClientBatchSyncRequest) -> Dict[str, Any]:
@@ -3185,6 +3385,7 @@ async def get_clients_inventory(
     """
     Returns verified observed runtime inventory directly from Xray memory across all managed inbounds.
     """
-    return await asyncio.to_thread(_get_clients_inventory_sync, req)
+    async with _state_mutation_lock:
+        return await asyncio.to_thread(_get_clients_inventory_sync, req)
 
 
