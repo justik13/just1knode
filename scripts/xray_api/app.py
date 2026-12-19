@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import uuid as uuid_lib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -815,6 +816,39 @@ def _xray_email_for_inbound(
 _state_mutation_thread_lock = threading.RLock()
 _epoch_sync_lock = threading.RLock()
 
+_mutation_executor: Optional[ThreadPoolExecutor] = None
+_mutation_executor_lock = threading.Lock()
+
+
+def _get_mutation_executor() -> ThreadPoolExecutor:
+    global _mutation_executor
+    with _mutation_executor_lock:
+        if _mutation_executor is None or getattr(_mutation_executor, "_shutdown", False):
+            _mutation_executor = ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="xray-mut",
+            )
+        return _mutation_executor
+
+
+def _shutdown_mutation_executor() -> None:
+    global _mutation_executor
+    with _mutation_executor_lock:
+        executor = _mutation_executor
+        _mutation_executor = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+async def _run_in_mutation_executor(fn, /, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    call = (
+        functools.partial(fn, *args, **kwargs)
+        if kwargs
+        else (functools.partial(fn, *args) if args else fn)
+    )
+    return await loop.run_in_executor(_get_mutation_executor(), call)
+
 
 def _acquire_rlock(
     lock: threading.RLock,
@@ -1000,7 +1034,7 @@ def sync_active_users_with_epoch(
             return
         try:
             if grpc_client._active_users_epoch != current_epoch:
-                now = time.time()
+                now = time.monotonic()
                 if (
                     _last_restore_attempt_epoch == current_epoch
                     and (now - _last_restore_attempt_ts) < _RESTORE_FAILURE_COOLDOWN_SEC
@@ -1073,36 +1107,52 @@ async def _try_state_mutation_lock(*, timeout: float = 0.0):
             _state_mutation_lock.release()
 
 
-def _parse_positive_float_env(name: str, default: float) -> float:
+def _parse_positive_float_env(
+    name: str, default: float, *, max_value: Optional[float] = None
+) -> float:
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return default
     try:
         val = float(raw)
-        return val if math.isfinite(val) and val > 0 else default
+        if not math.isfinite(val) or val <= 0:
+            return default
+        return min(val, max_value) if max_value is not None else val
     except ValueError:
         return default
 
 
-def _parse_positive_int_env(name: str, default: int) -> int:
+def _parse_positive_int_env(
+    name: str, default: int, *, max_value: Optional[int] = None
+) -> int:
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return default
     try:
         val = int(raw)
-        return val if val > 0 else default
+        if val <= 0:
+            return default
+        return min(val, max_value) if max_value is not None else val
     except ValueError:
         return default
 
 
 _BRIDGE_CODE_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
-BRIDGE_PROBE_INTERVAL = _parse_positive_float_env("BRIDGE_PROBE_INTERVAL", 60.0)
+BRIDGE_PROBE_INTERVAL = _parse_positive_float_env(
+    "BRIDGE_PROBE_INTERVAL", 60.0, max_value=3600.0
+)
 BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL = max(
     float(BRIDGE_PROBE_INTERVAL),
-    _parse_positive_float_env("BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL", 1800.0),
+    _parse_positive_float_env(
+        "BRIDGE_PROBE_EXCLUDED_MAX_INTERVAL", 1800.0, max_value=3600.0
+    ),
 )
-BRIDGE_PROBE_TIMEOUT = _parse_positive_float_env("BRIDGE_PROBE_TIMEOUT", 8.0)
-BRIDGE_PROBE_MIN_BYTES = _parse_positive_int_env("BRIDGE_PROBE_MIN_BYTES", 36864)
+BRIDGE_PROBE_TIMEOUT = _parse_positive_float_env(
+    "BRIDGE_PROBE_TIMEOUT", 8.0, max_value=3600.0
+)
+BRIDGE_PROBE_MIN_BYTES = _parse_positive_int_env(
+    "BRIDGE_PROBE_MIN_BYTES", 36864, max_value=100_000_000
+)
 BRIDGE_PROBE_URLS = [
     u.strip()
     for u in os.getenv(
@@ -1389,6 +1439,20 @@ def _probe_via_socks5_sync(
 
 
 _BRIDGE_CONFIRM_PROBES_AFTER_FAIL = 1
+_DETERMINISTIC_SOCKS5_ERROR_PREFIXES = (
+    "SOCKS5 auth method rejected",
+    "SOCKS5 auth failed",
+    "SOCKS5 connect error",
+    "Unexpected EOF during SOCKS5 handshake",
+)
+
+
+def _is_deterministic_local_probe_error(err: str | None) -> bool:
+    if not err:
+        return False
+    if err.startswith(_DETERMINISTIC_SOCKS5_ERROR_PREFIXES):
+        return True
+    return "Connection refused" in err
 
 
 async def _probe_target_with_confirmation(
@@ -1459,6 +1523,8 @@ async def _probe_target_with_confirmation(
                 break
             tag_err = p_err
             had_failure = True
+            if _is_deterministic_local_probe_error(p_err):
+                break
 
         if tag_ok:
             if single_tag:
@@ -1601,7 +1667,9 @@ async def _bridge_probe_loop() -> None:
         await asyncio.sleep(max(5.0, float(BRIDGE_PROBE_INTERVAL) - elapsed))
 
 
-EPOCH_WATCHER_INTERVAL = _parse_positive_float_env("EPOCH_WATCHER_INTERVAL", 15.0)
+EPOCH_WATCHER_INTERVAL = _parse_positive_float_env(
+    "EPOCH_WATCHER_INTERVAL", 15.0, max_value=3600.0
+)
 
 
 async def _epoch_watcher_loop() -> None:
@@ -1643,58 +1711,65 @@ async def lifespan(_app: FastAPI):
     bridge_probe_task = None
     epoch_watcher_task = None
     try:
-        retries = 5
-        while retries > 0:
-            if await asyncio.to_thread(grpc_client.is_healthy):
-                async with _state_mutation_lock:
-                    current_epoch = await asyncio.to_thread(_resolve_current_epoch_sync)
-                    if current_epoch:
-                        await asyncio.to_thread(sync_active_users_with_epoch, current_epoch)
-                break
-            retries -= 1
-            if retries > 0:
-                await asyncio.sleep(1)
-        else:
-            logger.warning(
-                "Xray gRPC is not immediately available at startup. Spawning background retry task."
-            )
+        try:
+            retries = 5
+            while retries > 0:
+                if await asyncio.to_thread(grpc_client.is_healthy):
+                    async with _state_mutation_lock:
+                        current_epoch = await asyncio.to_thread(_resolve_current_epoch_sync)
+                        if current_epoch:
+                            await _run_in_mutation_executor(
+                                sync_active_users_with_epoch, current_epoch
+                            )
+                    break
+                retries -= 1
+                if retries > 0:
+                    await asyncio.sleep(1)
+            else:
+                logger.warning(
+                    "Xray gRPC is not immediately available at startup. Spawning background retry task."
+                )
 
-            async def _background_retry_sync():
-                while True:
-                    await asyncio.sleep(5)
-                    try:
-                        if not await asyncio.to_thread(grpc_client.is_healthy):
-                            continue
-                        async with _state_mutation_lock:
-                            curr_epoch = await asyncio.to_thread(_resolve_current_epoch_sync)
-                            if not curr_epoch:
+                async def _background_retry_sync():
+                    while True:
+                        await asyncio.sleep(5)
+                        try:
+                            if not await asyncio.to_thread(grpc_client.is_healthy):
                                 continue
-                            if grpc_client._active_users_epoch != curr_epoch:
-                                await asyncio.to_thread(sync_active_users_with_epoch, curr_epoch)
-                            if grpc_client._active_users_epoch == curr_epoch:
-                                logger.info("Background startup client restoration succeeded.")
-                                break
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.debug("Background startup retry attempt failed: %s", exc)
+                            async with _state_mutation_lock:
+                                curr_epoch = await asyncio.to_thread(_resolve_current_epoch_sync)
+                                if not curr_epoch:
+                                    continue
+                                if grpc_client._active_users_epoch != curr_epoch:
+                                    await _run_in_mutation_executor(
+                                        sync_active_users_with_epoch, curr_epoch
+                                    )
+                                if grpc_client._active_users_epoch == curr_epoch:
+                                    logger.info("Background startup client restoration succeeded.")
+                                    break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.debug("Background startup retry attempt failed: %s", exc)
 
-            bg_task = asyncio.create_task(_background_retry_sync())
-    except Exception as e:
-        logger.error("Startup client restoration error: %s", e)
-    if str(get_node_state_metadata().get("role") or "") == "ru_hub":
-        bridge_probe_task = asyncio.create_task(_bridge_probe_loop())
-        epoch_watcher_task = asyncio.create_task(_epoch_watcher_loop())
-    yield
-    # Shutdown
-    tasks_to_await = []
-    for t in (epoch_watcher_task, bridge_probe_task, bg_task):
-        if t is not None and not t.done():
-            t.cancel()
-            tasks_to_await.append(t)
-    if tasks_to_await:
-        await asyncio.gather(*tasks_to_await, return_exceptions=True)
-    grpc_client.close()
+                bg_task = asyncio.create_task(_background_retry_sync())
+        except Exception as e:
+            logger.error("Startup client restoration error: %s", e)
+        if str(get_node_state_metadata().get("role") or "") == "ru_hub":
+            bridge_probe_task = asyncio.create_task(_bridge_probe_loop())
+            epoch_watcher_task = asyncio.create_task(_epoch_watcher_loop())
+        yield
+    finally:
+        # Shutdown
+        tasks_to_await = []
+        for t in (epoch_watcher_task, bridge_probe_task, bg_task):
+            if t is not None and not t.done():
+                t.cancel()
+                tasks_to_await.append(t)
+        if tasks_to_await:
+            await asyncio.gather(*tasks_to_await, return_exceptions=True)
+        _shutdown_mutation_executor()
+        grpc_client.close()
 
 
 app = FastAPI(
@@ -2321,7 +2396,7 @@ async def get_health(response: Response, _: bool = Depends(verify_api_key)) -> D
                                 blocking=False,
                             )
                         else:
-                            await asyncio.to_thread(
+                            await _run_in_mutation_executor(
                                 sync_active_users_with_epoch,
                                 running_epoch,
                                 timeout=rem_timeout,
@@ -2331,7 +2406,7 @@ async def get_health(response: Response, _: bool = Depends(verify_api_key)) -> D
         if grpc_client._active_users_epoch != running_epoch:
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
-    return await asyncio.to_thread(
+    payload = await asyncio.to_thread(
         _build_v1_health_payload_sync,
         is_running=is_running,
         grpc_ok=grpc_ok,
@@ -2342,6 +2417,9 @@ async def get_health(response: Response, _: bool = Depends(verify_api_key)) -> D
         boot_id=boot_id,
         starttime=starttime,
     )
+    if response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE and payload.get("status") == "ok":
+        payload["status"] = "degraded"
+    return payload
 
 
 @app.get("/v1/node/status")
@@ -2554,6 +2632,25 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
 _UNSET = object()
 
 
+def _lookup_service_state(
+    service_states: Dict[str, Any],
+    canonical_svc: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Find per-service state dict by canonical key or legacy alias ('wl', 'xray_vless')."""
+    if not canonical_svc:
+        return None
+    svc_meta = service_states.get(canonical_svc)
+    if isinstance(svc_meta, dict):
+        return svc_meta
+    for s_key, st_val in service_states.items():
+        if (
+            client_store.canonicalize_service(str(s_key)) == canonical_svc
+            and isinstance(st_val, dict)
+        ):
+            return st_val
+    return None
+
+
 @_with_state_mutation_thread_lock
 def _sync_client_cached_lookup_sync(
     req: ClientSyncRequest, client_uuid: str, desired_state: str
@@ -2584,7 +2681,6 @@ def _sync_client_cached_lookup_sync(
     )
 
     stored_entry: Optional[Dict[str, Any]] = None
-    is_fenced_cached = bool(cached.get("fenced")) or cached.get("result") == "already_newer"
     want_active = desired_state == "active"
 
     if epoch_valid:
@@ -2594,14 +2690,14 @@ def _sync_client_cached_lookup_sync(
             if isinstance(stored_entry, dict):
                 top_tombstone = bool(stored_entry.get("tombstone", False))
                 raw_svc_states = stored_entry.get("service_states")
-                if isinstance(raw_svc_states, dict) and raw_svc_states:
-                    svc_state = raw_svc_states.get(effective_svc) if effective_svc else None
+                if isinstance(raw_svc_states, dict):
+                    svc_state = _lookup_service_state(raw_svc_states, effective_svc)
                     if isinstance(svc_state, dict):
                         stored_tombstone = top_tombstone or bool(svc_state.get("tombstone", False))
                         stored_ver = svc_state.get("version")
                         stored_active = svc_state.get("is_active")
                     else:
-                        stored_tombstone = top_tombstone
+                        stored_tombstone = top_tombstone if not raw_svc_states else False
                         stored_ver = None
                         stored_active = None
                 else:
@@ -2616,7 +2712,7 @@ def _sync_client_cached_lookup_sync(
                         and stored_ver > req.version
                     )
                     or (stored_active is not None and bool(stored_active) != want_active)
-                    or (not is_fenced_cached and want_active and stored_active is not True)
+                    or (want_active and stored_active is not True)
                 ):
                     logger.info(
                         "Cached idempotent op for key %s invalidated by client_store (tombstone=%s, stored_ver=%s, req_ver=%s, stored_active=%s)",
@@ -2627,7 +2723,7 @@ def _sync_client_cached_lookup_sync(
                         stored_active,
                     )
                     epoch_valid = False
-            elif not is_fenced_cached and want_active:
+            elif want_active:
                 logger.info(
                     "Cached idempotent op for key %s invalidated: client %s missing from client_store",
                     req.idempotency_key,
@@ -2638,7 +2734,7 @@ def _sync_client_cached_lookup_sync(
             logger.warning("Could not verify client_store for cached key %s: %s", req.idempotency_key, e)
             epoch_valid = False
 
-    if epoch_valid and not is_fenced_cached:
+    if epoch_valid:
         node_meta = get_node_state_metadata()
         node_role = str(node_meta.get("role") or "").strip().lower()
         if node_role not in ("eu_hub", "exit_node"):
@@ -2708,7 +2804,8 @@ def _sync_client_cached_lookup_sync(
         current_epoch,
         req.expected_node_epoch,
     )
-    completed_idempotent_ops.pop(req.idempotency_key, None)
+    if current_epoch is not None:
+        completed_idempotent_ops.pop(req.idempotency_key, None)
     return None
 
 
@@ -2728,7 +2825,7 @@ async def sync_client(req: ClientSyncRequest, _: bool = Depends(verify_api_key))
     if req.idempotency_key:
         op_lock = await _get_inflight_op_lock(f"idem:{req.idempotency_key}")
         async with op_lock, _state_mutation_lock:
-            cached_resp = await asyncio.to_thread(
+            cached_resp = await _run_in_mutation_executor(
                 _sync_client_cached_lookup_sync, req, client_uuid, desired_state
             )
             if cached_resp is not None:
@@ -2739,8 +2836,15 @@ async def sync_client(req: ClientSyncRequest, _: bool = Depends(verify_api_key))
         return await _sync_client_internal(req, client_uuid, desired_state)
 
 
+_BATCH_SYNC_DEADLINE_SEC = 55.0
+
+
 @_with_state_mutation_thread_lock
-def _batch_sync_clients_sync(req: ClientBatchSyncRequest) -> Dict[str, Any]:
+def _batch_sync_clients_sync(
+    req: ClientBatchSyncRequest,
+    *,
+    deadline_mono: Optional[float] = None,
+) -> Dict[str, Any]:
     node_meta = get_node_state_metadata()
     node_role = str(node_meta.get("role") or "").strip().lower()
     if node_role in ("eu_hub", "exit_node"):
@@ -2768,7 +2872,22 @@ def _batch_sync_clients_sync(req: ClientBatchSyncRequest) -> Dict[str, Any]:
 
     working_entries = copy.deepcopy(preloaded_entries)
     try:
-        for item in req.clients:
+        for idx, item in enumerate(req.clients):
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                for rem_item in req.clients[idx:]:
+                    try:
+                        rem_key = str(uuid_lib.UUID((rem_item.uuid or "").strip())).lower()
+                    except Exception:
+                        rem_key = str(rem_item.uuid)
+                    failed.setdefault(rem_key, "batch_timeout: aborted to protect event loop")
+                logger.warning(
+                    "Batch sync aborted at deadline after %d/%d clients (%d succeeded, %d remaining)",
+                    idx,
+                    len(req.clients),
+                    len(succeeded),
+                    len(req.clients) - idx,
+                )
+                break
             try:
                 clean_uuid = str(uuid_lib.UUID((item.uuid or "").strip())).lower()
                 desired_state = (
@@ -2844,18 +2963,19 @@ def _batch_sync_clients_sync(req: ClientBatchSyncRequest) -> Dict[str, Any]:
                     for c_uid, is_act, ver, em, svc, _init_st in pending_mutations:
                         disk_entry = entries.get(c_uid)
                         if isinstance(disk_entry, dict):
+                            top_tomb = bool(disk_entry.get("tombstone", False))
                             svc_key = client_store.canonicalize_service(svc)
                             svc_states = disk_entry.get("service_states")
                             if isinstance(svc_states, dict):
-                                disk_svc = svc_states.get(svc_key) if svc_key else None
+                                disk_svc = _lookup_service_state(svc_states, svc_key)
                                 if isinstance(disk_svc, dict):
-                                    disk_tomb = bool(disk_svc.get("tombstone", False))
+                                    disk_tomb = top_tomb or bool(disk_svc.get("tombstone", False))
                                     disk_ver = disk_svc.get("version")
                                 else:
-                                    disk_tomb = False
+                                    disk_tomb = top_tomb if not svc_states else False
                                     disk_ver = None
                             else:
-                                disk_tomb = bool(disk_entry.get("tombstone", False))
+                                disk_tomb = top_tomb
                                 disk_ver = disk_entry.get("version")
                             if disk_tomb or (ver is not None and disk_ver is not None and disk_ver > ver):
                                 continue
@@ -2912,7 +3032,11 @@ async def batch_sync_clients(
 ) -> Dict[str, Any]:
     """Batch-synchronizes a list of clients with per-UUID result tracking."""
     async with _state_mutation_lock:
-        return await asyncio.to_thread(_batch_sync_clients_sync, req)
+        return await _run_in_mutation_executor(
+            _batch_sync_clients_sync,
+            req,
+            deadline_mono=time.monotonic() + _BATCH_SYNC_DEADLINE_SEC,
+        )
 
 
 async def _sync_client_internal(
@@ -2925,7 +3049,7 @@ async def _sync_client_internal(
 ) -> Dict[str, Any]:
     uuid_lock = await _get_inflight_op_lock(f"uuid:{client_uuid}")
     async with uuid_lock:
-        return await asyncio.to_thread(
+        return await _run_in_mutation_executor(
             _sync_client_unlocked_sync,
             req,
             client_uuid,
@@ -3005,12 +3129,13 @@ def _sync_client_unlocked_sync(
 
     if req.version is not None:
         if curr_entry:
+            top_tombstone = bool(curr_entry.get("tombstone", False))
             service_states = curr_entry.get("service_states")
             if isinstance(service_states, dict):
-                if effective_service in service_states:
-                    svc_meta = service_states[effective_service]
+                svc_meta = _lookup_service_state(service_states, effective_service)
+                if isinstance(svc_meta, dict):
                     curr_ver = svc_meta.get("version")
-                    is_tombstone = svc_meta.get("tombstone", False)
+                    is_tombstone = top_tombstone or bool(svc_meta.get("tombstone", False))
                     curr_state = (
                         "disabled"
                         if is_tombstone
@@ -3018,11 +3143,11 @@ def _sync_client_unlocked_sync(
                     )
                 else:
                     curr_ver = None
-                    is_tombstone = False
+                    is_tombstone = top_tombstone if not service_states else False
                     curr_state = "disabled"
             else:
                 curr_ver = curr_entry.get("version")
-                is_tombstone = curr_entry.get("tombstone", False)
+                is_tombstone = top_tombstone
                 curr_state = (
                     "disabled"
                     if is_tombstone
@@ -3326,12 +3451,7 @@ def _inventory_entry_version(
     raw_ver: Any = None
     if eff_service:
         if isinstance(service_states, dict) and service_states:
-            svc_meta = service_states.get(eff_service)
-            if not isinstance(svc_meta, dict):
-                for s_key, st_val in service_states.items():
-                    if client_store.canonicalize_service(s_key) == eff_service and isinstance(st_val, dict):
-                        svc_meta = st_val
-                        break
+            svc_meta = _lookup_service_state(service_states, eff_service)
             if isinstance(svc_meta, dict):
                 raw_ver = svc_meta.get("version")
         elif (
@@ -3463,6 +3583,6 @@ async def get_clients_inventory(
     Returns verified observed runtime inventory directly from Xray memory across all managed inbounds.
     """
     async with _state_mutation_lock:
-        return await asyncio.to_thread(_get_clients_inventory_sync, req)
+        return await _run_in_mutation_executor(_get_clients_inventory_sync, req)
 
 
