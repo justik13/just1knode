@@ -2396,11 +2396,19 @@ async def get_health(response: Response, _: bool = Depends(verify_api_key)) -> D
                                 blocking=False,
                             )
                         else:
-                            await _run_in_mutation_executor(
-                                sync_active_users_with_epoch,
-                                running_epoch,
+                            await asyncio.wait_for(
+                                _run_in_mutation_executor(
+                                    sync_active_users_with_epoch,
+                                    running_epoch,
+                                    timeout=rem_timeout,
+                                ),
                                 timeout=rem_timeout,
                             )
+                    except TimeoutError:
+                        logger.warning(
+                            "v1/health epoch sync timed out after %.2fs (mutation executor busy)",
+                            rem_timeout,
+                        )
                     except Exception as e:
                         logger.error("v1/health epoch sync failed: %s", e)
         if grpc_client._active_users_epoch != running_epoch:
