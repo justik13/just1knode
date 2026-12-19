@@ -2,6 +2,7 @@ import asyncio
 import copy
 from datetime import datetime, timezone
 import fcntl
+import functools
 import json
 import logging
 import math
@@ -806,7 +807,37 @@ def _xray_email_for_inbound(
     )
 
 
+# Lock ordering (strict DAG, zero cycles):
+# op_lock (asyncio, "idem:*") -> _state_mutation_lock (asyncio)
+#   -> uuid_lock (asyncio, "uuid:*") -> _state_mutation_thread_lock (RLock)
+#   -> _epoch_sync_lock (RLock) -> leaf locks (grpc_client._lock,
+#      client_store._file_lock, epoch_manager._lock_file, idempotency SQLite)
+_state_mutation_thread_lock = threading.RLock()
 _epoch_sync_lock = threading.RLock()
+
+
+def _acquire_rlock(
+    lock: threading.RLock,
+    *,
+    blocking: bool = True,
+    timeout: Optional[float] = None,
+) -> bool:
+    if not blocking:
+        return lock.acquire(blocking=False)
+    if timeout is not None:
+        return lock.acquire(blocking=True, timeout=max(0.0, float(timeout)))
+    return lock.acquire(blocking=True)
+
+
+def _with_state_mutation_thread_lock(fn):
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        with _state_mutation_thread_lock:
+            return fn(*args, **kwargs)
+
+    return _wrapped
+
+
 _last_restore_attempt_ts = 0.0
 _last_restore_attempt_epoch: Optional[str] = None
 _RESTORE_FAILURE_COOLDOWN_SEC = 60.0
@@ -934,48 +965,76 @@ def restore_persisted_clients_to_xray() -> tuple[int, bool]:
     return restored_unique, had_failures
 
 
-def sync_active_users_with_epoch(current_epoch: Optional[str], *, blocking: bool = True) -> None:
+def sync_active_users_with_epoch(
+    current_epoch: Optional[str],
+    *,
+    blocking: bool = True,
+    timeout: Optional[float] = None,
+) -> None:
     """Ensures in-memory active users set is aligned with current Xray epoch."""
     global _last_restore_attempt_ts, _last_restore_attempt_epoch
     if not current_epoch:
         return
-    if not _epoch_sync_lock.acquire(blocking=blocking):
+    deadline = (
+        time.monotonic() + max(0.0, float(timeout))
+        if (blocking and timeout is not None)
+        else None
+    )
+    if not _acquire_rlock(
+        _state_mutation_thread_lock, blocking=blocking, timeout=timeout
+    ):
         return
     try:
-        if grpc_client._active_users_epoch != current_epoch:
-            now = time.time()
-            if (
-                _last_restore_attempt_epoch == current_epoch
-                and (now - _last_restore_attempt_ts) < _RESTORE_FAILURE_COOLDOWN_SEC
-            ):
-                logger.debug(
-                    "Skipping client restoration for epoch %s due to recent failure cooldown (%.1fs remaining)",
-                    current_epoch,
-                    _RESTORE_FAILURE_COOLDOWN_SEC - (now - _last_restore_attempt_ts),
-                )
-                return
-            if grpc_client.is_healthy():
-                logger.info(
-                    "Xray instance epoch changed (%s -> %s). Invalidating active users cache and restoring active persisted clients.",
-                    grpc_client._active_users_epoch,
-                    current_epoch,
-                )
-                grpc_client.clear_active_users()
-                _restored, had_failures = restore_persisted_clients_to_xray()
-                if not had_failures:
-                    grpc_client._active_users_epoch = current_epoch
-                    _last_restore_attempt_ts = 0.0
-                    _last_restore_attempt_epoch = None
+        rem_timeout = (
+            max(0.0, deadline - time.monotonic()) if deadline is not None else None
+        )
+        epoch_blocking = (
+            blocking if (rem_timeout is None or rem_timeout > 0.0) else False
+        )
+        epoch_timeout = (
+            rem_timeout if (rem_timeout is not None and rem_timeout > 0.0) else None
+        )
+        if not _acquire_rlock(
+            _epoch_sync_lock, blocking=epoch_blocking, timeout=epoch_timeout
+        ):
+            return
+        try:
+            if grpc_client._active_users_epoch != current_epoch:
+                now = time.time()
+                if (
+                    _last_restore_attempt_epoch == current_epoch
+                    and (now - _last_restore_attempt_ts) < _RESTORE_FAILURE_COOLDOWN_SEC
+                ):
+                    logger.debug(
+                        "Skipping client restoration for epoch %s due to recent failure cooldown (%.1fs remaining)",
+                        current_epoch,
+                        _RESTORE_FAILURE_COOLDOWN_SEC - (now - _last_restore_attempt_ts),
+                    )
+                    return
+                if grpc_client.is_healthy():
+                    logger.info(
+                        "Xray instance epoch changed (%s -> %s). Invalidating active users cache and restoring active persisted clients.",
+                        grpc_client._active_users_epoch,
+                        current_epoch,
+                    )
+                    grpc_client.clear_active_users()
+                    _restored, had_failures = restore_persisted_clients_to_xray()
+                    if not had_failures:
+                        grpc_client._active_users_epoch = current_epoch
+                        _last_restore_attempt_ts = 0.0
+                        _last_restore_attempt_epoch = None
+                    else:
+                        _last_restore_attempt_ts = now
+                        _last_restore_attempt_epoch = current_epoch
                 else:
-                    _last_restore_attempt_ts = now
-                    _last_restore_attempt_epoch = current_epoch
-            else:
-                logger.debug(
-                    "Xray instance epoch changed to %s, but gRPC is not healthy yet. Deferring client restoration.",
-                    current_epoch,
-                )
+                    logger.debug(
+                        "Xray instance epoch changed to %s, but gRPC is not healthy yet. Deferring client restoration.",
+                        current_epoch,
+                    )
+        finally:
+            _epoch_sync_lock.release()
     finally:
-        _epoch_sync_lock.release()
+        _state_mutation_thread_lock.release()
 
 
 _state_mutation_lock = asyncio.Lock()
@@ -2250,10 +2309,23 @@ async def get_health(response: Response, _: bool = Depends(verify_api_key)) -> D
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     elif running_epoch:
         if grpc_client._active_users_epoch != running_epoch:
+            lock_deadline = time.monotonic() + _V1_HEALTH_LOCK_WAIT_SEC
             async with _try_state_mutation_lock(timeout=_V1_HEALTH_LOCK_WAIT_SEC) as acquired:
                 if acquired and grpc_client._active_users_epoch != running_epoch:
+                    rem_timeout = max(0.0, lock_deadline - time.monotonic())
                     try:
-                        await asyncio.to_thread(sync_active_users_with_epoch, running_epoch)
+                        if rem_timeout <= 0.0:
+                            await asyncio.to_thread(
+                                sync_active_users_with_epoch,
+                                running_epoch,
+                                blocking=False,
+                            )
+                        else:
+                            await asyncio.to_thread(
+                                sync_active_users_with_epoch,
+                                running_epoch,
+                                timeout=rem_timeout,
+                            )
                     except Exception as e:
                         logger.error("v1/health epoch sync failed: %s", e)
         if grpc_client._active_users_epoch != running_epoch:
@@ -2482,6 +2554,7 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
 _UNSET = object()
 
 
+@_with_state_mutation_thread_lock
 def _sync_client_cached_lookup_sync(
     req: ClientSyncRequest, client_uuid: str, desired_state: str
 ) -> Optional[Dict[str, Any]]:
@@ -2519,19 +2592,20 @@ def _sync_client_cached_lookup_sync(
             entries = client_store.load_client_entries()
             stored_entry = entries.get(client_uuid)
             if isinstance(stored_entry, dict):
+                top_tombstone = bool(stored_entry.get("tombstone", False))
                 raw_svc_states = stored_entry.get("service_states")
                 if isinstance(raw_svc_states, dict) and raw_svc_states:
                     svc_state = raw_svc_states.get(effective_svc) if effective_svc else None
                     if isinstance(svc_state, dict):
-                        stored_tombstone = bool(svc_state.get("tombstone", False))
+                        stored_tombstone = top_tombstone or bool(svc_state.get("tombstone", False))
                         stored_ver = svc_state.get("version")
                         stored_active = svc_state.get("is_active")
                     else:
-                        stored_tombstone = False
+                        stored_tombstone = top_tombstone
                         stored_ver = None
                         stored_active = None
                 else:
-                    stored_tombstone = bool(stored_entry.get("tombstone", False))
+                    stored_tombstone = top_tombstone
                     stored_ver = stored_entry.get("version")
                     stored_active = stored_entry.get("is_active")
                 if (
@@ -2652,7 +2726,7 @@ async def sync_client(req: ClientSyncRequest, _: bool = Depends(verify_api_key))
 
     # Durable idempotency check with concurrency serialization
     if req.idempotency_key:
-        op_lock = await _get_inflight_op_lock(req.idempotency_key)
+        op_lock = await _get_inflight_op_lock(f"idem:{req.idempotency_key}")
         async with op_lock, _state_mutation_lock:
             cached_resp = await asyncio.to_thread(
                 _sync_client_cached_lookup_sync, req, client_uuid, desired_state
@@ -2665,6 +2739,7 @@ async def sync_client(req: ClientSyncRequest, _: bool = Depends(verify_api_key))
         return await _sync_client_internal(req, client_uuid, desired_state)
 
 
+@_with_state_mutation_thread_lock
 def _batch_sync_clients_sync(req: ClientBatchSyncRequest) -> Dict[str, Any]:
     node_meta = get_node_state_metadata()
     node_role = str(node_meta.get("role") or "").strip().lower()
@@ -2860,6 +2935,7 @@ async def _sync_client_internal(
         )
 
 
+@_with_state_mutation_thread_lock
 def _sync_client_unlocked_sync(
     req: ClientSyncRequest,
     client_uuid: str,
@@ -3279,6 +3355,7 @@ def _inventory_entry_version(
     return None
 
 
+@_with_state_mutation_thread_lock
 def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[str, Any]:
     """Run blocking client_store read, epoch sync, and Xray gRPC presence probes off the event loop."""
     target_inbounds = (
