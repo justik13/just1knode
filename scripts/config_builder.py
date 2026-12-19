@@ -76,8 +76,25 @@ def clean_code(val, fallback):
     return c or fallback
 
 
-def resolve_nginx_dns_servers(resolv_conf_path="/etc/resolv.conf"):
-    """Collect valid IPv4 nameservers for nginx runtime resolver, defaulting to systemd-resolved stub."""
+_FOREIGN_PUBLIC_DNS_SERVERS = frozenset({
+    "8.8.8.8",
+    "8.8.4.4",
+    "1.1.1.1",
+    "1.0.0.1",
+    "9.9.9.9",
+    "149.112.112.112",
+})
+_RU_LOCAL_FALLBACK_DNS_SERVERS = ("77.88.8.8", "77.88.8.1")
+
+
+def resolve_nginx_dns_servers(resolv_conf_path="/etc/resolv.conf", *, role="ru_hub"):
+    """Collect valid IPv4 nameservers for nginx runtime resolver.
+
+    On `ru_hub` (RU zone), prefer local loopback stubs (e.g. `127.0.0.53`, `127.0.0.1`)
+    and non-foreign resolvers from `/etc/resolv.conf`, filtering out foreign public
+    UDP/53 resolvers (`8.8.8.8`, `8.8.4.4`, `1.1.1.1`, `1.0.0.1`, `9.9.9.9`,
+    `149.112.112.112`) and falling back to RU Yandex DNS (`77.88.8.8`, `77.88.8.1`).
+    """
     servers = []
     if resolv_conf_path and os.path.exists(resolv_conf_path):
         try:
@@ -92,6 +109,19 @@ def resolve_nginx_dns_servers(resolv_conf_path="/etc/resolv.conf"):
                             servers.append(parts[1])
         except Exception:
             pass
+
+    if str(role or "").strip().lower() == "ru_hub":
+        local_stubs = [s for s in servers if s.startswith("127.")]
+        non_foreign_other = [
+            s
+            for s in servers
+            if not s.startswith("127.") and s not in _FOREIGN_PUBLIC_DNS_SERVERS
+        ]
+        ru_candidates = local_stubs + non_foreign_other
+        if ru_candidates:
+            return ru_candidates
+        return list(_RU_LOCAL_FALLBACK_DNS_SERVERS)
+
     return servers or ["127.0.0.53"]
 
 
@@ -1003,7 +1033,7 @@ def main():
             srv_names = " ".join([x for x in dict.fromkeys([domain] + cdn_doms) if x and x != "-"]) or (domain or "localhost")
             resolver_block = ""
             if bot_domain:
-                dns_list = " ".join(resolve_nginx_dns_servers())
+                dns_list = " ".join(resolve_nginx_dns_servers(role=role))
                 resolver_block = (
                     f"    resolver {dns_list} valid=30s ipv6=off;\n"
                     "    resolver_timeout 5s;\n"
