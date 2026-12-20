@@ -81,46 +81,79 @@ _FOREIGN_PUBLIC_DNS_SERVERS = frozenset({
     "8.8.4.4",
     "1.1.1.1",
     "1.0.0.1",
+    "1.1.1.2",
+    "1.1.1.3",
     "9.9.9.9",
+    "9.9.9.10",
+    "9.9.9.11",
     "149.112.112.112",
+    "208.67.222.222",
+    "208.67.220.220",
+    "94.140.14.14",
+    "94.140.15.15",
 })
 _RU_LOCAL_FALLBACK_DNS_SERVERS = ("77.88.8.8", "77.88.8.1")
 
 
-def resolve_nginx_dns_servers(resolv_conf_path="/etc/resolv.conf", *, role="ru_hub"):
+def _parse_resolv_conf_ipv4(path):
+    servers = []
+    if not path or not os.path.exists(path):
+        return servers
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fp:
+            for line in fp:
+                stripped = line.strip()
+                if not stripped or stripped.startswith(("#", ";")):
+                    continue
+                parts = stripped.split()
+                if len(parts) >= 2 and parts[0] == "nameserver" and is_valid_ipv4(parts[1]):
+                    if parts[1] not in servers:
+                        servers.append(parts[1])
+    except Exception:
+        pass
+    return servers
+
+
+def resolve_nginx_dns_servers(
+    resolv_conf_path="/etc/resolv.conf",
+    *,
+    role="ru_hub",
+    systemd_resolv_conf_path="/run/systemd/resolve/resolv.conf",
+):
     """Collect valid IPv4 nameservers for nginx runtime resolver.
 
     On `ru_hub` (RU zone), prefer local loopback stubs (e.g. `127.0.0.53`, `127.0.0.1`)
-    and non-foreign resolvers from `/etc/resolv.conf`, filtering out foreign public
-    UDP/53 resolvers (`8.8.8.8`, `8.8.4.4`, `1.1.1.1`, `1.0.0.1`, `9.9.9.9`,
-    `149.112.112.112`) and falling back to RU Yandex DNS (`77.88.8.8`, `77.88.8.1`).
+    and non-foreign resolvers from `/etc/resolv.conf`, rejecting `0.0.0.0` and foreign
+    public UDP/53 resolvers, falling back to RU Yandex DNS (`77.88.8.8`, `77.88.8.1`).
+    If `127.0.0.53` is backed exclusively by foreign public DNS (or `0.0.0.0`) in
+    `/run/systemd/resolve/resolv.conf`, return RU Yandex DNS instead.
     """
-    servers = []
-    if resolv_conf_path and os.path.exists(resolv_conf_path):
-        try:
-            with open(resolv_conf_path, "r", encoding="utf-8", errors="replace") as fp:
-                for line in fp:
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith(("#", ";")):
-                        continue
-                    parts = stripped.split()
-                    if len(parts) >= 2 and parts[0] == "nameserver" and is_valid_ipv4(parts[1]):
-                        if parts[1] not in servers:
-                            servers.append(parts[1])
-        except Exception:
-            pass
+    servers = _parse_resolv_conf_ipv4(resolv_conf_path)
 
     if str(role or "").strip().lower() == "ru_hub":
+        servers = [s for s in servers if s != "0.0.0.0"]
         local_stubs = [s for s in servers if s.startswith("127.")]
+        if "127.0.0.53" in local_stubs:
+            systemd_upstreams = _parse_resolv_conf_ipv4(systemd_resolv_conf_path)
+            if systemd_upstreams and all(
+                s == "0.0.0.0" or s in _FOREIGN_PUBLIC_DNS_SERVERS
+                for s in systemd_upstreams
+            ):
+                return list(_RU_LOCAL_FALLBACK_DNS_SERVERS)
         non_foreign_other = [
             s
             for s in servers
             if not s.startswith("127.") and s not in _FOREIGN_PUBLIC_DNS_SERVERS
         ]
         ru_candidates = local_stubs + non_foreign_other
-        if ru_candidates:
-            return ru_candidates
-        return list(_RU_LOCAL_FALLBACK_DNS_SERVERS)
+        if not ru_candidates:
+            return list(_RU_LOCAL_FALLBACK_DNS_SERVERS)
+        if len(ru_candidates) == 1 and not ru_candidates[0].startswith("127."):
+            fallback = _RU_LOCAL_FALLBACK_DNS_SERVERS[0]
+            if fallback == ru_candidates[0]:
+                fallback = _RU_LOCAL_FALLBACK_DNS_SERVERS[1]
+            ru_candidates.append(fallback)
+        return ru_candidates
 
     return servers or ["127.0.0.53"]
 
