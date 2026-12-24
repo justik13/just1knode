@@ -495,13 +495,13 @@ def test_ru_hub_bridge_xhttp_fp_and_dedup_invariants(tmp_path: Path) -> None:
     assert std_ob["streamSettings"]["xhttpSettings"]["path"] == "/assets_11223344"
     assert std_ob["streamSettings"]["xhttpSettings"]["mode"] == "stream-one"
     assert std_ob["streamSettings"]["xhttpSettings"]["extra"]["xmux"]["maxConnections"] == 0
-    assert "flow" not in std_ob["settings"]["vnext"][0]["users"][0]
+    assert "flow" not in std_ob["settings"]
 
     bi_ob = by_tag["bridge-bi-nl1"]
     assert bi_ob["streamSettings"]["network"] == "tcp"
     assert bi_ob["streamSettings"]["tlsSettings"]["fingerprint"] == "chrome"
     assert bi_ob["streamSettings"]["tlsSettings"]["alpn"] == ["h2", "http/1.1"]
-    assert bi_ob["settings"]["vnext"][0]["users"][0]["flow"] == "xtls-rprx-vision"
+    assert bi_ob["settings"]["flow"] == "xtls-rprx-vision"
 
     # Observatory probe interval and subjectSelector
     assert cfg["observatory"]["probeInterval"] == "120s"

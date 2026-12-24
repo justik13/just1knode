@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Download and install official Xray-core
-ARG XRAY_VERSION=26.11.9
+ARG XRAY_VERSION=26.12.22
 RUN set -eux; \
     curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"; \
     mkdir -p /usr/local/share/xray /usr/local/etc/xray; \
