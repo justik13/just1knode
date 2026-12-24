@@ -423,7 +423,9 @@ def main():
             port = 443
         if not is_valid_ipv4(ip) or not is_valid_uuid(uid) or not is_valid_fqdn(sni) or not (1 <= port <= 65535):
             return None
-        user_cfg = {
+        settings_cfg = {
+            "address": ip,
+            "port": port,
             "id": uid,
             "encryption": "none",
         }
@@ -462,7 +464,7 @@ def main():
             }
         else:
             if flow:
-                user_cfg["flow"] = flow
+                settings_cfg["flow"] = flow
             stream_settings = {
                 "network": "tcp",
                 "security": "tls",
@@ -473,13 +475,7 @@ def main():
         return {
             "tag": ob_tag,
             "protocol": "vless",
-            "settings": {
-                "vnext": [{
-                    "address": ip,
-                    "port": port,
-                    "users": [user_cfg],
-                }]
-            },
+            "settings": settings_cfg,
             "streamSettings": stream_settings,
         }
 

@@ -3,9 +3,9 @@
 # JUST1KNODE - Модуль Xray Core (modules/xray/core.sh)
 # =============================================================================
 
-XRAY_VERSION_PINNED="${XRAY_VERSION_PINNED:-26.11.9}"
-XRAY_SHA256_64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
-XRAY_SHA256_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
+XRAY_VERSION_PINNED="${XRAY_VERSION_PINNED:-26.12.22}"
+XRAY_SHA256_64="70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
+XRAY_SHA256_ARM64="8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6"
 
 XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
 XRAY_CONFIG_DIR="${XRAY_CONFIG_DIR:-/usr/local/etc/xray}"
