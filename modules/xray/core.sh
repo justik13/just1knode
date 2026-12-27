@@ -49,8 +49,10 @@ install_xray_binaries() {
     if declare -F get_state_val >/dev/null 2>&1; then
         _cur_role="$(get_state_val "role" "unconfigured" 2>/dev/null || echo "unconfigured")"
     fi
-    if [[ "$_cur_role" != "ru_hub" || ! -f "${XRAY_SHARE_DIR}/geoip.dat" || ! -f "${XRAY_SHARE_DIR}/geosite.dat" ]]; then
-        unzip -q -o "$tmp_zip" geoip.dat geosite.dat -d "$XRAY_SHARE_DIR/" || true
+    if [[ "$_cur_role" == "ru_hub" || "$_cur_role" == "unconfigured" ]]; then
+        if [[ ! -f "${XRAY_SHARE_DIR}/geoip.dat" || ! -f "${XRAY_SHARE_DIR}/geosite.dat" ]]; then
+            unzip -q -o "$tmp_zip" geoip.dat geosite.dat -d "$XRAY_SHARE_DIR/" || true
+        fi
     fi
     rm -f "$tmp_zip"
     chmod +x "$XRAY_BIN"
@@ -58,6 +60,22 @@ install_xray_binaries() {
 
 deploy_xray_systemd_service() {
     mkdir -p "${SYSTEMD_SYSTEM_DIR}"
+    local mem_mb=1024 gomem_mb=512 mem_high_mb=700 mem_max_mb=820
+    if [[ -r /proc/meminfo ]]; then
+        local mem_kb=""
+        mem_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+        if [[ "$mem_kb" =~ ^[0-9]+$ ]] && (( mem_kb > 0 )); then
+            mem_mb=$(( mem_kb / 1024 ))
+        fi
+    fi
+    gomem_mb=$(( mem_mb * 55 / 100 ))
+    (( gomem_mb < 400 )) && gomem_mb=400
+    (( gomem_mb > 1536 )) && gomem_mb=1536
+    mem_high_mb=$(( mem_mb * 68 / 100 ))
+    (( mem_high_mb < 512 )) && mem_high_mb=512
+    mem_max_mb=$(( mem_mb * 80 / 100 ))
+    (( mem_max_mb < 640 )) && mem_max_mb=640
+
     cat > "${SYSTEMD_SYSTEM_DIR}/xray.service" <<EOF
 [Unit]
 Description=Xray Service
@@ -69,10 +87,13 @@ User=root
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
+Environment=GOMEMLIMIT=${gomem_mb}MiB
 ExecStart=${XRAY_BIN} run -config ${XRAY_CONFIG}
 Restart=on-failure
 LimitNPROC=10000
 LimitNOFILE=1000000
+MemoryHigh=${mem_high_mb}M
+MemoryMax=${mem_max_mb}M
 
 [Install]
 WantedBy=multi-user.target

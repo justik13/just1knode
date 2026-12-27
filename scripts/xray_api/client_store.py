@@ -89,11 +89,27 @@ class ClientStore:
         )
         now_ts = time.time()
         tombstone_cutoff = now_ts - (14 * 86400.0)
-        pruned_entries = {
-            u: m
-            for u, m in entries.items()
-            if not (m.get("tombstone") is True and float(m.get("updated_at", 0)) < tombstone_cutoff)
-        }
+        inactive_cutoff = now_ts - (30 * 86400.0)
+
+        def _should_prune(meta: Dict[str, Any]) -> bool:
+            if not isinstance(meta, dict):
+                return False
+            try:
+                updated_at = float(meta.get("updated_at", 0) or 0)
+            except (TypeError, ValueError):
+                updated_at = 0.0
+            if meta.get("tombstone") is True and updated_at < tombstone_cutoff:
+                return True
+            if updated_at > 0 and updated_at < inactive_cutoff and meta.get("is_active", True) is False:
+                svc_states = meta.get("service_states")
+                if not isinstance(svc_states, dict) or all(
+                    isinstance(st, dict) and st.get("is_active") is not True
+                    for st in svc_states.values()
+                ):
+                    return True
+            return False
+
+        pruned_entries = {u: m for u, m in entries.items() if not _should_prune(m)}
         if len(pruned_entries) < len(entries):
             entries.clear()
             entries.update(pruned_entries)

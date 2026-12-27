@@ -4,17 +4,23 @@
 # =============================================================================
 
 _tune_nginx_main_conf() {
+    local role="${1:-ru_hub}"
+    local worker_conns="4096"
+    if [[ "$role" == "eu_hub" || "$role" == "exit_node" ]]; then
+        worker_conns="1024"
+    fi
     local nginx_dir="${NGINX_CONF_DIR:-/etc/nginx}"
     local main_conf="${nginx_dir}/nginx.conf"
     [[ -f "$main_conf" ]] || return 0
-    python3 - "$main_conf" <<'PYEOF'
+    python3 - "$main_conf" "$worker_conns" <<'PYEOF'
 import os, re, sys, tempfile
 main_conf = sys.argv[1]
+worker_conns = sys.argv[2] if len(sys.argv) > 2 else "4096"
 with open(main_conf, "r", encoding="utf-8", errors="replace") as f:
     text = f.read()
 cleaned = re.sub(
     r"(events\s*\{[^}]*?worker_connections\s+)\d+(\s*;)",
-    r"\g<1>4096\g<2>",
+    rf"\g<1>{worker_conns}\g<2>",
     text,
     count=1,
     flags=re.DOTALL,
@@ -186,7 +192,11 @@ print(
             rm -f "${nginx_dir}/sites-enabled/just1k-fallback80.conf" 2>/dev/null || true
         fi
     fi
-    _tune_nginx_main_conf
+    local _cur_role="ru_hub"
+    if declare -F get_state_val >/dev/null 2>&1; then
+        _cur_role="$(get_state_val "role" "ru_hub" 2>/dev/null || echo "ru_hub")"
+    fi
+    _tune_nginx_main_conf "$_cur_role"
     rm -f "$tmp_nginx" 2>/dev/null || true
 
     if ! nginx -t >/dev/null 2>&1; then

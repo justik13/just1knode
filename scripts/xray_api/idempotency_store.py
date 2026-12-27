@@ -21,6 +21,7 @@ class DurableIdempotencyStore:
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
+        self._writes_since_prune = 0
         self._init_db()
 
     @contextmanager
@@ -38,6 +39,7 @@ class DurableIdempotencyStore:
         try:
             with self._get_conn() as conn:
                 conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA journal_size_limit=1048576")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS idempotent_ops (
@@ -102,17 +104,20 @@ class DurableIdempotencyStore:
                     """,
                     (key, data_str, now_ts, client_id_val),
                 )
-                cur = conn.execute("SELECT COUNT(*) FROM idempotent_ops")
-                count = cur.fetchone()[0]
-                if count > 2000:
-                    conn.execute(
-                        """
-                        DELETE FROM idempotent_ops WHERE idempotency_key IN (
-                            SELECT idempotency_key FROM idempotent_ops
-                            ORDER BY created_at ASC LIMIT 500
+                self._writes_since_prune += 1
+                if self._writes_since_prune >= 50:
+                    self._writes_since_prune = 0
+                    cur = conn.execute("SELECT COUNT(*) FROM idempotent_ops")
+                    count = cur.fetchone()[0]
+                    if count > 2000:
+                        conn.execute(
+                            """
+                            DELETE FROM idempotent_ops WHERE idempotency_key IN (
+                                SELECT idempotency_key FROM idempotent_ops
+                                ORDER BY created_at ASC LIMIT 500
+                            )
+                            """
                         )
-                        """
-                    )
         except Exception as e:
             logger.warning("Failed to persist idempotent op %s: %s", key, e)
 

@@ -462,6 +462,18 @@ ensure_xray_api_healthy() {
 }
 
 apply_node_sysctl_hardening() {
+    local mem_mb=1024 tcp_buf_max=8388608 conntrack_max=65536
+    if [[ -r /proc/meminfo ]]; then
+        local mem_kb=""
+        mem_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+        if [[ "$mem_kb" =~ ^[0-9]+$ ]] && (( mem_kb > 0 )); then
+            mem_mb=$(( mem_kb / 1024 ))
+        fi
+    fi
+    if (( mem_mb > 2048 )); then
+        tcp_buf_max=16777216
+        conntrack_max=262144
+    fi
     local conf_path="${JUST1KNODE_SYSCTL_IPV6_CONF:-/etc/sysctl.d/99-disable-ipv6.conf}"
     mkdir -p "$(dirname "$conf_path")" 2>/dev/null || true
     cat > "$conf_path" <<EOF 2>/dev/null || true
@@ -476,19 +488,32 @@ net.core.somaxconn = 65535
 net.ipv4.ip_local_port_range = 32768 65535
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.rmem_max = ${tcp_buf_max}
+net.core.wmem_max = ${tcp_buf_max}
+net.ipv4.tcp_rmem = 4096 87380 ${tcp_buf_max}
+net.ipv4.tcp_wmem = 4096 65536 ${tcp_buf_max}
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_max_syn_backlog = 16384
-net.netfilter.nf_conntrack_max = 262144
+net.netfilter.nf_conntrack_max = ${conntrack_max}
 net.netfilter.nf_conntrack_udp_timeout = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 120
 EOF
     chmod 644 "$conf_path" 2>/dev/null || true
+
+    local journald_conf="${JUST1KNODE_JOURNALD_CONF:-/etc/systemd/journald.conf.d/99-just1knode.conf}"
+    if [[ -n "${JUST1KNODE_JOURNALD_CONF:-}" || -d /etc/systemd ]]; then
+        local desired_journald=$'[Journal]\nSystemMaxUse=100M\nRuntimeMaxUse=32M\n'
+        local cur_journald=""
+        [[ -f "$journald_conf" ]] && cur_journald="$(cat "$journald_conf" 2>/dev/null || true)"
+        if [[ "$cur_journald"$'\n' != "$desired_journald" ]]; then
+            mkdir -p "$(dirname "$journald_conf")" 2>/dev/null || true
+            printf '%s' "$desired_journald" > "$journald_conf" 2>/dev/null || true
+            chmod 644 "$journald_conf" 2>/dev/null || true
+            systemctl restart systemd-journald 2>/dev/null || true
+        fi
+    fi
 
     local ufw_conf="${JUST1KNODE_UFW_SYSCTL_CONF:-/etc/ufw/sysctl.conf}"
     if [[ -f "$ufw_conf" ]]; then
@@ -926,9 +951,9 @@ if 'just1k-wl-default' in xray_inbound_ports:
     lines.extend([
         'upstream xray_xhttp_default {',
         f'    server 127.0.0.1:{def_port};',
-        '    keepalive 128;',
-        '    keepalive_requests 100000;',
-        '    keepalive_timeout 300s;',
+        '    keepalive 32;',
+        '    keepalive_requests 10000;',
+        '    keepalive_timeout 60s;',
         '}',
         '',
     ])
@@ -943,9 +968,9 @@ for t, p in xray_inbound_ports.items():
                 seen_codes.add(c_tag)
                 lines.append(f'upstream xray_xhttp_loc_{c_tag} {{')
                 lines.append(f'    server 127.0.0.1:{port_num};')
-                lines.append('    keepalive 128;')
-                lines.append('    keepalive_requests 100000;')
-                lines.append('    keepalive_timeout 300s;')
+                lines.append('    keepalive 32;')
+                lines.append('    keepalive_requests 10000;')
+                lines.append('    keepalive_timeout 60s;')
                 lines.append('}')
                 lines.append('')
             except Exception:
@@ -957,9 +982,9 @@ for t, p in xray_inbound_ports.items():
                 port_num = int(p)
                 lines.append(f'upstream xray_xhttp_{m_tag} {{')
                 lines.append(f'    server 127.0.0.1:{port_num};')
-                lines.append('    keepalive 128;')
-                lines.append('    keepalive_requests 100000;')
-                lines.append('    keepalive_timeout 300s;')
+                lines.append('    keepalive 32;')
+                lines.append('    keepalive_requests 10000;')
+                lines.append('    keepalive_timeout 60s;')
                 lines.append('}')
                 lines.append('')
             except Exception:
