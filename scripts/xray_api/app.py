@@ -178,25 +178,6 @@ def _load_links_data() -> Dict[str, Any]:
     return {}
 
 
-def _get_sni_routes(links_data: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
-    data = links_data if isinstance(links_data, dict) else _load_links_data()
-    standard = data.get("standard") if isinstance(data, dict) else None
-    if not isinstance(standard, dict):
-        return []
-    raw_routes = standard.get("sni_routes")
-    if not isinstance(raw_routes, list):
-        return []
-    routes: List[Dict[str, str]] = []
-    for item in raw_routes:
-        if not isinstance(item, dict):
-            continue
-        sni = str(item.get("sni") or "").strip().lower()
-        bridge_code = str(item.get("bridge_code") or "").strip().lower()
-        if sni and bridge_code:
-            routes.append({"sni": sni, "bridge_code": bridge_code})
-    return routes
-
-
 def _load_module_errors() -> Dict[str, str]:
     mp = _module_errors_path()
     if mp.exists():
@@ -2216,7 +2197,6 @@ def _build_node_status_payload(
         "last_apply": _load_last_apply(),
         "ssl_cert": _load_ssl_cert_info(domain_str),
         "links": links_data,
-        "sni_routes": _get_sni_routes(links_data),
         "xhttp_locations": _get_xhttp_location_routes(),
         "inbounds": get_all_managed_inbounds(),
         "bot_connected": bool(bot_status.get("connected")),

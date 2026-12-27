@@ -25,7 +25,6 @@ if not isinstance(lk, dict):
 
 std = (lk.get("standard") or {}).get("bridges") or []
 bi = (lk.get("bi") or {}).get("bridges") or []
-sni_routes = (lk.get("standard") or {}).get("sni_routes") or []
 
 print("  [Админка links.json — Стандарт (VLESS TLS)]:")
 if std:
@@ -34,11 +33,6 @@ if std:
         print(f"    {i}. [{p.get('code', '-')}] {p.get('ip', '-')}:{p.get('port', 443)} (SNI: {p.get('sni', '-')}){mark}")
 else:
     print("    ⚪ Не задано")
-
-if sni_routes:
-    print("  [SNI-маршруты Стандарта]:")
-    for rt in sni_routes:
-        print(f"    • {rt.get('sni', '-')} -> мост [{rt.get('bridge_code', '-')}]")
 
 print("  [Админка links.json — Белый Интернет (XHTTP + CDN)]:")
 if bi:

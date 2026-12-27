@@ -178,17 +178,6 @@ class BridgeSpec(BaseModel):
         return self
 
 
-class SniRouteSpec(BaseModel):
-    sni: str
-    bridge_code: str = Field(..., min_length=1, max_length=48, pattern=r"^[a-zA-Z0-9_-]+$")
-
-    @model_validator(mode="after")
-    def validate_route(self) -> "SniRouteSpec":
-        self.sni = _validate_fqdn_strict(self.sni)
-        self.bridge_code = self.bridge_code.strip().lower()
-        return self
-
-
 class IncomingHubSpec(BaseModel):
     code: Optional[str] = Field(default=None, max_length=48)
     ip: Optional[str] = None
@@ -221,7 +210,6 @@ class HubRouteSpec(BaseModel):
 
 class NodeLinksSectionSpec(BaseModel):
     bridges: List[BridgeSpec] = Field(default_factory=list)
-    sni_routes: List[SniRouteSpec] = Field(default_factory=list)
     locations: List[Dict[str, Any]] = Field(default_factory=list)
     secret_base_path: Optional[str] = Field(default=None, max_length=128)
 
