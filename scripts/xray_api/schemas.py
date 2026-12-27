@@ -118,7 +118,7 @@ class ClientSyncRequest(BaseModel):
 
 class InventoryRequest(BaseModel):
     client_ids: Optional[List[str]] = Field(
-        None, description="Optional list of client UUIDs to probe"
+        None, max_length=1000, description="Optional list of client UUIDs to probe"
     )
     service: Optional[Literal["vless", "white_internet", "wl"]] = Field(
         None, description="Optional service filter: 'vless' or 'white_internet'"

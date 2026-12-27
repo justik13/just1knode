@@ -490,20 +490,57 @@ def main():
 
     def antiabuse_rules():
         return [
-            {"type": "field", "ip": ["geoip:private"], "outboundTag": "just1k-wl-block"},
+            {
+                "type": "field",
+                "ip": [
+                    "0.0.0.0/8",
+                    "10.0.0.0/8",
+                    "100.64.0.0/10",
+                    "127.0.0.0/8",
+                    "169.254.0.0/16",
+                    "172.16.0.0/12",
+                    "192.0.0.0/24",
+                    "192.0.2.0/24",
+                    "192.168.0.0/16",
+                    "198.18.0.0/15",
+                    "198.51.100.0/24",
+                    "203.0.113.0/24",
+                    "224.0.0.0/4",
+                    "240.0.0.0/4",
+                    "::1/128",
+                    "fc00::/7",
+                    "fe80::/10",
+                ],
+                "outboundTag": "just1k-wl-block",
+            },
             {"type": "field", "protocol": ["bittorrent"], "outboundTag": "just1k-wl-block"},
             {"type": "field", "port": "25", "outboundTag": "just1k-wl-block"},
             {"type": "field", "port": "6881-6889", "outboundTag": "just1k-wl-block"},
             {"type": "field", "port": "443", "network": "udp", "outboundTag": "just1k-wl-block"},
         ]
 
+    is_ru_hub = role == "ru_hub"
+    level0_policy = {
+        "handshake": 10,
+        "connIdle": 300,
+        "uplinkOnly": 1,
+        "downlinkOnly": 1,
+        "bufferSize": 128,
+    }
+    if is_ru_hub:
+        level0_policy["statsUserUplink"] = True
+        level0_policy["statsUserDownlink"] = True
+
     cfg = {
         "log": {"access": "none", "loglevel": "warning"},
         "stats": {},
         "api": {"tag": "api", "services": ["HandlerService", "StatsService"]},
         "policy": {
-            "levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}},
-            "system": {"statsInboundUplink": True, "statsInboundDownlink": True},
+            "levels": {"0": level0_policy},
+            "system": {
+                "statsInboundUplink": is_ru_hub,
+                "statsInboundDownlink": is_ru_hub,
+            },
         },
         "inbounds": [
             {
@@ -1081,7 +1118,7 @@ def main():
                 + "    server_tokens off;\n"
                 + resolver_block
                 + "    client_max_body_size 0;\n"
-                + "    large_client_header_buffers 16 64k;\n"
+                + "    large_client_header_buffers 4 64k;\n"
                 + "    client_header_buffer_size 16k;\n"
                 + "    tcp_nodelay on;\n"
                 + "\n".join(cidr_lines) + "\n"

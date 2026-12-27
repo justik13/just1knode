@@ -134,6 +134,7 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_ciphers HIGH:!aNULL:!MD5;
     server_tokens off;
+    access_log off;
 
     location / {
         proxy_pass http://127.0.0.1:5001;
@@ -187,6 +188,7 @@ server {
     listen 127.0.0.1:80 default_server;
     server_name _;
     server_tokens off;
+    access_log off;
 
     location / {
         return 404 "Not Found\n";
@@ -197,6 +199,7 @@ server {
 ${h2_listen}
     server_name _;
     server_tokens off;
+    access_log off;
 
     location / {
         return 404 "Not Found\n";

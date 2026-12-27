@@ -428,7 +428,7 @@ class _InflightLock:
         try:
             self.lock.release()
         finally:
-            await self._release_ref()
+            await asyncio.shield(self._release_ref())
 
 
 async def _get_inflight_op_lock(key: str) -> _InflightLock:
@@ -1292,6 +1292,21 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+_probe_ssl_ctx_lock = threading.Lock()
+_probe_ssl_ctx: Optional[ssl.SSLContext] = None
+
+
+def _get_probe_ssl_context() -> ssl.SSLContext:
+    """Return a lazily cached SSLContext for local SOCKS5 HTTPS bridge probes."""
+    global _probe_ssl_ctx
+    if _probe_ssl_ctx is not None:
+        return _probe_ssl_ctx
+    with _probe_ssl_ctx_lock:
+        if _probe_ssl_ctx is None:
+            _probe_ssl_ctx = ssl.create_default_context()
+        return _probe_ssl_ctx
+
+
 def _probe_via_socks5_sync(
     socks_port: int,
     bridge_tag: str,
@@ -1362,7 +1377,7 @@ def _probe_via_socks5_sync(
         io_sock: socket.socket = raw_sock
         if parsed.scheme == "https":
             raw_sock.settimeout(_remaining())
-            ctx = ssl.create_default_context()
+            ctx = _get_probe_ssl_context()
             tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
             tls_sock.settimeout(_remaining())
             io_sock = tls_sock
