@@ -145,6 +145,7 @@ get_state_val() {{
         echo "${{2:-}}"
     fi
 }}
+log() {{ :; }}
 warn() {{ :; }}
 apply_node_sysctl_hardening() {{ :; }}
 _sync_all_role_certs() {{ :; }}
