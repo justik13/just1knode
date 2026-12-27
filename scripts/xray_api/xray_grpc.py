@@ -96,7 +96,7 @@ class XrayGrpcClient:
             raise RuntimeError("Protobuf modules not loaded")
 
         eff_email = (email or user_id).strip()
-        account = account_pb2.Account(id=user_id, flow=flow, encryption="none")
+        account = account_pb2.Account(id=user_id, flow=flow)
         account_typed = typed_message_pb2.TypedMessage(
             type="xray.proxy.vless.Account", value=account.SerializeToString()
         )

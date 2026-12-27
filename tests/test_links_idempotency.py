@@ -94,6 +94,7 @@ def _run_apply_v2_hub(
     write_applied_hash: bool,
     xray_initially_active: bool = True,
     nginx_initially_active: bool = True,
+    defer_xray_restart: bool = False,
 ) -> tuple[list[str], Path]:
     state_dir = tmp_path / "state"
     xray_dir = tmp_path / "xray"
@@ -135,6 +136,7 @@ source "{BASE_SH}"
 export STATE_DIR="{state_dir}"
 export XRAY_CONFIG="{xray_cfg}"
 export NGINX_CONF_DIR="{nginx_dir}"
+export JUST1KNODE_DEFER_XRAY_RESTART="{"1" if defer_xray_restart else "0"}"
 
 get_state_val() {{
     if [[ "$1" == "role" ]]; then
@@ -246,3 +248,25 @@ def test_apply_v2_hub_restarts_xray_when_inactive_even_if_hash_matches(tmp_path:
     )
     assert "restart xray" in calls
     assert "reload nginx" not in calls
+
+
+@pytest.mark.skipif(not _posix_bash_available(), reason="POSIX bash + sha256sum required")
+def test_apply_v2_hub_defers_xray_restart_when_requested(tmp_path: Path) -> None:
+    old_cfg = '{"inbounds": [], "outbounds": [{"tag": "a"}]}\n'
+    new_cfg = '{"inbounds": [], "outbounds": [{"tag": "b"}]}\n'
+    old_ngx = "server { listen 127.0.0.1:8080; }\n"
+    new_ngx = "server { listen 127.0.0.1:8080; location /x {} }\n"
+    calls, applied_hash_file = _run_apply_v2_hub(
+        tmp_path,
+        initial_xray_cfg=old_cfg,
+        rendered_xray_cfg=new_cfg,
+        initial_nginx_cfg=old_ngx,
+        rendered_nginx_cfg=new_ngx,
+        write_applied_hash=True,
+        xray_initially_active=True,
+        nginx_initially_active=True,
+        defer_xray_restart=True,
+    )
+    assert "restart xray" not in calls
+    assert "reload nginx" in calls
+    assert applied_hash_file.read_text(encoding="utf-8").strip() == hashlib.sha256(old_cfg.encode()).hexdigest()

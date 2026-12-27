@@ -73,12 +73,16 @@ cfg = {
             "listen": "127.0.0.1",
             "port": grpc_port,
             "protocol": "dokodemo-door",
-            "settings": {"address": "127.0.0.1"}
+            "settings": {"rewriteAddress": "127.0.0.1"}
         }
     ],
     "outbounds": [
         {"tag": "direct", "protocol": "freedom"},
-        {"tag": "just1k-wl-api", "protocol": "blackhole", "settings": {}}
+        {
+            "tag": "just1k-wl-api",
+            "protocol": "freedom",
+            "settings": {"firewall": [{"action": "block", "logLevel": "none"}]}
+        }
     ],
     "routing": {
         "domainStrategy": "AsIs",
@@ -99,7 +103,7 @@ if role == "ru_hub":
             "listen": "0.0.0.0",
             "port": 443,
             "protocol": "vless",
-            "settings": {"clients": [], "decryption": "none"},
+            "settings": {"users": [], "decryption": "none"},
             "streamSettings": {"network": "tcp", "security": "none"}
         },
         {
@@ -107,7 +111,7 @@ if role == "ru_hub":
             "listen": "0.0.0.0",
             "port": 8081,
             "protocol": "vless",
-            "settings": {"clients": [], "decryption": "none"},
+            "settings": {"users": [], "decryption": "none"},
             "streamSettings": {"network": "tcp", "security": "none"}
         },
         {
@@ -115,7 +119,7 @@ if role == "ru_hub":
             "listen": "0.0.0.0",
             "port": 8082,
             "protocol": "vless",
-            "settings": {"clients": [], "decryption": "none"},
+            "settings": {"users": [], "decryption": "none"},
             "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {"path": "/wi-test-xhttp"}}
         },
         {
@@ -123,7 +127,7 @@ if role == "ru_hub":
             "listen": "0.0.0.0",
             "port": 8083,
             "protocol": "vless",
-            "settings": {"clients": [], "decryption": "none"},
+            "settings": {"users": [], "decryption": "none"},
             "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {"path": f"/wi-test-xhttp-{loc_code}"}}
         }
     ])
@@ -133,7 +137,7 @@ else:
         "listen": "0.0.0.0",
         "port": 443,
         "protocol": "vless",
-        "settings": {"clients": [], "decryption": "none"},
+        "settings": {"users": [], "decryption": "none"},
         "streamSettings": {"network": "tcp", "security": "none"}
     })
 

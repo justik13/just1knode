@@ -374,6 +374,17 @@ def main():
             "certificates": certificates,
         }
 
+    def build_block_outbound(tag="just1k-wl-block"):
+        return {
+            "tag": tag,
+            "protocol": "freedom",
+            "settings": {
+                "firewall": [
+                    {"action": "block", "logLevel": "none"},
+                ]
+            },
+        }
+
     def build_xhttp_inbound(tag, port, path, spec, clients_list):
         xs = {
             "mode": "packet-up",
@@ -381,7 +392,6 @@ def main():
             "uplinkHTTPMethod": spec["uplinkHTTPMethod"],
             "uplinkDataPlacement": spec["uplinkDataPlacement"],
             "scMaxEachPostBytes": 1000000,
-            "scMaxConcurrentPosts": 2,
             "scMinPostsIntervalMs": 10,
             "serverMaxHeaderBytes": 65536,
             "xPaddingObfsMode": True,
@@ -398,7 +408,7 @@ def main():
             "port": int(port),
             "protocol": "vless",
             "settings": {
-                "clients": clients_list,
+                "users": clients_list,
                 "decryption": "none",
             },
             "streamSettings": {
@@ -432,7 +442,6 @@ def main():
         transport = normalize_bridge_transport(peer.get("transport")) if use_utls else "vision"
         tls_cfg = {
             "serverName": sni,
-            "allowInsecure": False,
             "alpn": ["h2", "http/1.1"] if use_utls else ["http/1.1"],
         }
         if use_utls:
@@ -502,7 +511,7 @@ def main():
                 "listen": "127.0.0.1",
                 "port": 10085,
                 "protocol": "dokodemo-door",
-                "settings": {"address": "127.0.0.1"},
+                "settings": {"rewriteAddress": "127.0.0.1"},
             }
         ],
         "outbounds": [],
@@ -563,7 +572,7 @@ def main():
                 "port": 443,
                 "protocol": "vless",
                 "settings": {
-                    "clients": active_clients_list(vless_clients, "xtls-rprx-vision", revoked_vless),
+                    "users": active_clients_list(vless_clients, "xtls-rprx-vision", revoked_vless),
                     "decryption": "none",
                     "fallbacks": [fb_obj],
                 },
@@ -664,12 +673,8 @@ def main():
             "geosite:category-ru", "geosite:tld-ru",
             "domain:ru", "domain:su", "domain:xn--p1ai",
         ]
-        # outbounds[0] MUST be blackhole: guarantees zero-leak fallback if balancers or bridges are unreachable
-        cfg["outbounds"].append({
-            "tag": "just1k-wl-block",
-            "protocol": "blackhole",
-            "settings": {},
-        })
+        # outbounds[0] MUST be a blocking freedom outbound: guarantees zero-leak fallback if balancers or bridges are unreachable
+        cfg["outbounds"].append(build_block_outbound("just1k-wl-block"))
         cfg["outbounds"].append({
             "tag": "just1k-wl-direct",
             "protocol": "freedom",
@@ -794,7 +799,7 @@ def main():
                 "protocol": "socks",
                 "settings": {
                     "auth": "password",
-                    "accounts": [{"user": t, "pass": "just1k-probe"} for t in all_probe_tags],
+                    "users": [{"user": t, "pass": "just1k-probe"} for t in all_probe_tags],
                     "udp": False,
                     "userLevel": 1,
                 },
@@ -1137,7 +1142,7 @@ def main():
         eu_tls_settings = build_tls_settings(c_file, k_file, domain, alpn=["h2", "http/1.1"])
         if bridge_transport == "xhttp":
             eu_inbound_settings = {
-                "clients": list(in_clients_map.values()),
+                "users": list(in_clients_map.values()),
                 "decryption": "none",
             }
             eu_stream_settings = {
@@ -1151,7 +1156,7 @@ def main():
             }
         else:
             eu_inbound_settings = {
-                "clients": list(in_clients_map.values()),
+                "users": list(in_clients_map.values()),
                 "decryption": "none",
                 "fallbacks": [
                     {"alpn": "h2", "dest": "127.0.0.1:81"},
@@ -1174,7 +1179,7 @@ def main():
             "sniffing": {"enabled": False},
         })
 
-        # СТРОГО без freedom: только выходы на Выходные НОДЫ (links.json v2) + blackhole
+        # СТРОГО без открытого freedom: только выходы на Выходные НОДЫ (links.json v2) + blocking freedom
         exit_sources = links.get("exit_nodes") if isinstance(links.get("exit_nodes"), list) else []
 
         primary_exit_tag = None
@@ -1240,7 +1245,7 @@ def main():
                 })
 
         cfg["outbounds"].extend([
-            {"tag": "just1k-wl-block", "protocol": "blackhole", "settings": {}},
+            build_block_outbound("just1k-wl-block"),
         ])
         route_rules.append({
             "type": "field",
@@ -1279,7 +1284,7 @@ def main():
             "port": 443,
             "protocol": "vless",
             "settings": {
-                "clients": list(bridge_clients.values()),
+                "users": list(bridge_clients.values()),
                 "decryption": "none",
             },
             "streamSettings": {
@@ -1291,7 +1296,7 @@ def main():
         cfg["routing"]["domainStrategy"] = "IPOnDemand"
         cfg["outbounds"] = [
             {"tag": "direct", "protocol": "freedom", "settings": {}, "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4", "mark": 255}}},
-            {"tag": "just1k-wl-block", "protocol": "blackhole", "settings": {}},
+            build_block_outbound("just1k-wl-block"),
         ]
         cfg["routing"]["rules"] = [api_rule] + antiabuse_rules() + [
             {"type": "field", "inboundTag": ["just1k-vless-direct"], "outboundTag": "direct"}

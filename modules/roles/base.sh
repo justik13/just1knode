@@ -41,15 +41,22 @@ ensure_xray_stub_config() {
       "port": 10085,
       "protocol": "dokodemo-door",
       "settings": {
-        "address": "127.0.0.1"
+        "rewriteAddress": "127.0.0.1"
       }
     }
   ],
   "outbounds": [
     {
       "tag": "just1k-wl-block",
-      "protocol": "blackhole",
-      "settings": {}
+      "protocol": "freedom",
+      "settings": {
+        "firewall": [
+          {
+            "action": "block",
+            "logLevel": "none"
+          }
+        ]
+      }
     }
   ],
   "routing": {
@@ -406,18 +413,22 @@ apply_v2_hub_configuration() {
         ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
         ping_xray_api_health
     else
-        if ! systemctl restart xray || ! systemctl is-active --quiet xray; then
-            _restore_apply_backups
-            systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
-            systemctl restart xray 2>/dev/null || true
-            _cleanup_apply_backups
-            LAST_APPLY_ERROR="xray_restart_failed"
-            warn "Не удалось перезапустить службу Xray с новой конфигурацией!"
-            return 1
+        if [[ "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" == "1" ]] && systemctl is-active --quiet xray 2>/dev/null; then
+            log "Перезапуск Xray отложен до завершения обновления ядра."
+        else
+            if ! systemctl restart xray || ! systemctl is-active --quiet xray; then
+                _restore_apply_backups
+                systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+                systemctl restart xray 2>/dev/null || true
+                _cleanup_apply_backups
+                LAST_APPLY_ERROR="xray_restart_failed"
+                warn "Не удалось перезапустить службу Xray с новой конфигурацией!"
+                return 1
+            fi
+            _write_applied_xray_hash "$xray_cfg_hash_after"
+            ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
+            ping_xray_api_health
         fi
-        _write_applied_xray_hash "$xray_cfg_hash_after"
-        ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
-        ping_xray_api_health
     fi
     _cleanup_apply_backups
 

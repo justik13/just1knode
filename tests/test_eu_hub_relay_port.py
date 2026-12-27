@@ -371,7 +371,7 @@ def test_eu_hub_vision_has_h2_and_http11_fallbacks_and_xhttp_disables_fallback80
     vis_ib = next(ib for ib in vis_cfg["inbounds"] if ib["tag"] == "inbound-tls")
     assert vis_ib["streamSettings"]["network"] == "tcp"
     assert vis_ib["streamSettings"]["tlsSettings"]["alpn"] == ["h2", "http/1.1"]
-    assert vis_ib["settings"]["clients"][0]["flow"] == "xtls-rprx-vision"
+    assert vis_ib["settings"]["users"][0]["flow"] == "xtls-rprx-vision"
     assert vis_ib["settings"]["fallbacks"] == [
         {"alpn": "h2", "dest": "127.0.0.1:81"},
         {"dest": "127.0.0.1:80"},
@@ -399,7 +399,7 @@ def test_eu_hub_vision_has_h2_and_http11_fallbacks_and_xhttp_disables_fallback80
         "path": "/assets_abcd1234",
     }
     assert xh_ib["streamSettings"]["tlsSettings"]["alpn"] == ["h2", "http/1.1"]
-    assert "flow" not in xh_ib["settings"]["clients"][0]
+    assert "flow" not in xh_ib["settings"]["users"][0]
     assert "fallbacks" not in xh_ib["settings"]
 
     # Too-long bridge_xhttp_path (> 128) is rejected and replaced with generated /assets_<hex>
