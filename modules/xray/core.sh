@@ -68,13 +68,15 @@ deploy_xray_systemd_service() {
             mem_mb=$(( mem_kb / 1024 ))
         fi
     fi
-    gomem_mb=$(( mem_mb * 55 / 100 ))
-    (( gomem_mb < 400 )) && gomem_mb=400
+    gomem_mb=$(( mem_mb * 45 / 100 ))
+    (( gomem_mb < 320 )) && gomem_mb=320
     (( gomem_mb > 1536 )) && gomem_mb=1536
-    mem_high_mb=$(( mem_mb * 68 / 100 ))
-    (( mem_high_mb < 512 )) && mem_high_mb=512
-    mem_max_mb=$(( mem_mb * 80 / 100 ))
-    (( mem_max_mb < 640 )) && mem_max_mb=640
+    mem_high_mb=$(( mem_mb * 55 / 100 ))
+    (( mem_high_mb < 400 )) && mem_high_mb=400
+    (( mem_high_mb < gomem_mb + 64 )) && mem_high_mb=$(( gomem_mb + 64 ))
+    mem_max_mb=$(( mem_mb * 65 / 100 ))
+    (( mem_max_mb < 512 )) && mem_max_mb=512
+    (( mem_max_mb < mem_high_mb + 96 )) && mem_max_mb=$(( mem_high_mb + 96 ))
 
     cat > "${SYSTEMD_SYSTEM_DIR}/xray.service" <<EOF
 [Unit]

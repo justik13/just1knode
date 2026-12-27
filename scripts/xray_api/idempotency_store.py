@@ -3,6 +3,7 @@ import logging
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import uuid as uuid_lib
 from contextlib import contextmanager, suppress
@@ -21,6 +22,7 @@ class DurableIdempotencyStore:
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
+        self._prune_lock = threading.Lock()
         self._writes_since_prune = 0
         self._init_db()
 
@@ -30,6 +32,7 @@ class DurableIdempotencyStore:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         try:
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA journal_size_limit=1048576")
             with conn:
                 yield conn
         finally:
@@ -39,7 +42,6 @@ class DurableIdempotencyStore:
         try:
             with self._get_conn() as conn:
                 conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA journal_size_limit=1048576")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS idempotent_ops (
@@ -104,9 +106,13 @@ class DurableIdempotencyStore:
                     """,
                     (key, data_str, now_ts, client_id_val),
                 )
-                self._writes_since_prune += 1
-                if self._writes_since_prune >= 50:
-                    self._writes_since_prune = 0
+                should_prune = False
+                with self._prune_lock:
+                    self._writes_since_prune += 1
+                    if self._writes_since_prune >= 50:
+                        self._writes_since_prune = 0
+                        should_prune = True
+                if should_prune:
                     cur = conn.execute("SELECT COUNT(*) FROM idempotent_ops")
                     count = cur.fetchone()[0]
                     if count > 2000:
