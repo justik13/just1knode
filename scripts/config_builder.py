@@ -514,7 +514,7 @@ def main():
 
     is_ru_hub = role == "ru_hub"
     level0_policy = {
-        "handshake": 4,
+        "handshake": 10,
         "connIdle": 300,
         "uplinkOnly": 1,
         "downlinkOnly": 1,
