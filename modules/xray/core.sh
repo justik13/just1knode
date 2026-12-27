@@ -750,6 +750,11 @@ update_node() {
                 ensure_xrayapi_user
                 chown -R root:xrayapi "$api_dir" 2>/dev/null || true
                 chmod -R 750 "$api_dir" 2>/dev/null || true
+                if [[ -f "${node_dir}/modules/xray/api.sh" ]]; then
+                    # Перезагружаем api.sh с диска, чтобы deploy_xray_api_service применил обновлённый unit-шаблон
+                    # shellcheck source=/dev/null
+                    source "${node_dir}/modules/xray/api.sh"
+                fi
                 if declare -F deploy_xray_api_service >/dev/null 2>&1; then
                     if ! deploy_xray_api_service; then
                         rollback_node_components || true

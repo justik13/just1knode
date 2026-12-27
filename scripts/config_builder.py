@@ -392,6 +392,7 @@ def main():
             "uplinkHTTPMethod": spec["uplinkHTTPMethod"],
             "uplinkDataPlacement": spec["uplinkDataPlacement"],
             "scMaxEachPostBytes": 1000000,
+            "scMaxBufferedPosts": 100,
             "scMinPostsIntervalMs": 10,
             "serverMaxHeaderBytes": 65536,
             "xPaddingObfsMode": True,
@@ -1118,6 +1119,9 @@ def main():
                 + "    server_tokens off;\n"
                 + resolver_block
                 + "    client_max_body_size 0;\n"
+                + "    keepalive_requests 100000;\n"
+                + "    keepalive_time 24h;\n"
+                + "    keepalive_timeout 300s;\n"
                 + "    large_client_header_buffers 4 64k;\n"
                 + "    client_header_buffer_size 16k;\n"
                 + "    tcp_nodelay on;\n"
