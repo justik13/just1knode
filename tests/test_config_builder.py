@@ -136,6 +136,12 @@ def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path
     assert len(bridge_outs) == 2
     for ob in bridge_outs:
         assert ob["streamSettings"]["tlsSettings"]["fingerprint"] == "hellochrome_155"
+        assert "vnext" not in ob["settings"]
+        assert ob["settings"]["address"] in {"198.51.100.10", "198.51.100.20"}
+        assert ob["settings"]["port"] == 443
+        assert ob["settings"]["id"]
+        assert ob["settings"]["encryption"] == "none"
+        assert ob["settings"]["flow"] == "xtls-rprx-vision"
 
     ports = [ib["port"] for ib in cfg["inbounds"] if "port" in ib]
     assert len(ports) == len(set(ports))
@@ -183,6 +189,12 @@ def test_eu_hub_has_no_freedom_and_disables_utls_to_exit(tmp_path: Path) -> None
     assert any(ob.get("protocol") == "blackhole" for ob in cfg["outbounds"])
     exit_ob = next(ob for ob in cfg["outbounds"] if ob.get("tag") == "exit-fi1")
     assert exit_ob["streamSettings"]["tlsSettings"]["fingerprint"] == "unsafe"
+    assert "vnext" not in exit_ob["settings"]
+    assert exit_ob["settings"]["address"] == "203.0.113.10"
+    assert exit_ob["settings"]["port"] == 443
+    assert exit_ob["settings"]["id"]
+    assert exit_ob["settings"]["encryption"] == "none"
+    assert exit_ob["settings"]["flow"] == "xtls-rprx-vision"
 
     inbound = next(ib for ib in cfg["inbounds"] if ib.get("tag") == "inbound-tls")
     client_ids = {c["id"] for c in inbound["settings"]["clients"]}

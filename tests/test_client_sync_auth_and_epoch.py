@@ -317,3 +317,43 @@ def test_client_sync_request_real_pydantic_validation() -> None:
 
     with pytest.raises(ValueError, match="Invalid service"):
         cls(client_id=raw_uid, service="wireguard")
+
+
+def test_xray_grpc_add_user_already_exists_does_not_remove_vision_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grpc = pytest.importorskip("grpc")
+    grpc_mod = _load_real_module("xray_api_real_grpc_under_test", "xray_grpc.py")
+    assert grpc_mod.proxyman_cmd is not None and grpc_mod.proxyman_grpc is not None
+
+    uid = str(uuid.uuid4())
+    email = f"{uid}:de:std"
+    ops: list[str] = []
+    removed: list[tuple[str, str, str | None]] = []
+
+    class _AlreadyExistsRpcError(grpc.RpcError):
+        def details(self) -> str:
+            return f"User {email} already exists."
+
+    class _FakeHandlerStub:
+        def __init__(self, _channel: Any) -> None:
+            pass
+
+        def AlterInbound(self, req: Any, timeout: float | None = None) -> None:
+            ops.append(req.operation.type)
+            raise _AlreadyExistsRpcError()
+
+    monkeypatch.setattr(grpc_mod.proxyman_grpc, "HandlerServiceStub", _FakeHandlerStub)
+    client = grpc_mod.XrayGrpcClient()
+    monkeypatch.setattr(client, "_get_channel", lambda: object())
+    monkeypatch.setattr(
+        client,
+        "remove_user",
+        lambda tag, user_id, email=None: removed.append((tag, user_id, email)) or True,
+    )
+
+    ok = client.add_user("just1k-vless-direct", uid, flow="xtls-rprx-vision", email=email)
+    assert ok is True
+    assert removed == []
+    assert ops == ["xray.app.proxyman.command.AddUserOperation"]
+    assert ("just1k-vless-direct", email) in client._active_users

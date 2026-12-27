@@ -118,14 +118,8 @@ class XrayGrpcClient:
             except grpc.RpcError as exc:
                 details = (exc.details() or "").lower()
                 if "already exists" in details or "duplicate" in details:
-                    if flow:
-                        try:
-                            self.remove_user(inbound_tag, user_id, email=eff_email)
-                            stub.AlterInbound(req, timeout=self.timeout)
-                        except Exception as retry_exc:
-                            logger.error("Re-adding user %s with flow %s failed: %s", eff_email, flow, retry_exc)
-                            self.close()
-                            raise
+                    # Do not remove+re-add existing users: since Xray-core v26.12.22 (PR #7545),
+                    # RemoveUser immediately cancels all active connections for that user.
                     self._active_users.add((inbound_tag, eff_email))
                     return True
                 logger.error("AlterInbound AddUser failed: %s", exc)

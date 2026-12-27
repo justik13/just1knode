@@ -9,8 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Download and install official Xray-core
 ARG XRAY_VERSION=26.12.22
+ARG XRAY_SHA256_64=70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
 RUN set -eux; \
     curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip"; \
+    echo "${XRAY_SHA256_64}  /tmp/xray.zip" | sha256sum -c -; \
     mkdir -p /usr/local/share/xray /usr/local/etc/xray; \
     unzip -q /tmp/xray.zip xray -d /usr/local/bin/; \
     unzip -q /tmp/xray.zip geoip.dat geosite.dat -d /usr/local/share/xray/ || true; \

@@ -496,12 +496,22 @@ def test_ru_hub_bridge_xhttp_fp_and_dedup_invariants(tmp_path: Path) -> None:
     assert std_ob["streamSettings"]["xhttpSettings"]["mode"] == "stream-one"
     assert std_ob["streamSettings"]["xhttpSettings"]["extra"]["xmux"]["maxConnections"] == 0
     assert "flow" not in std_ob["settings"]
+    assert "vnext" not in std_ob["settings"]
+    assert std_ob["settings"]["address"] == "198.51.100.10"
+    assert std_ob["settings"]["port"] == 8443
+    assert std_ob["settings"]["id"] == shared_uuid
+    assert std_ob["settings"]["encryption"] == "none"
 
     bi_ob = by_tag["bridge-bi-nl1"]
     assert bi_ob["streamSettings"]["network"] == "tcp"
     assert bi_ob["streamSettings"]["tlsSettings"]["fingerprint"] == "chrome"
     assert bi_ob["streamSettings"]["tlsSettings"]["alpn"] == ["h2", "http/1.1"]
     assert bi_ob["settings"]["flow"] == "xtls-rprx-vision"
+    assert "vnext" not in bi_ob["settings"]
+    assert bi_ob["settings"]["address"] == "198.51.100.20"
+    assert bi_ob["settings"]["port"] == 443
+    assert bi_ob["settings"]["id"] == bi_only_uuid
+    assert bi_ob["settings"]["encryption"] == "none"
 
     # Observatory probe interval and subjectSelector
     assert cfg["observatory"]["probeInterval"] == "120s"
