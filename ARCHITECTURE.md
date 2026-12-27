@@ -4,7 +4,7 @@
 
 `just1knode` (версия задаётся в `VERSION` / `pyproject.toml`) — модульный CLI-менеджер серверных узлов Xray и HTTP-агент управления (`xray-api`) для трёхуровневой топологии:
 - `ru_hub` — входной шлюз (VLESS TLS, VLESS XHTTP + CDN-субмодули, проксирование `/sub/` на домен бота, маршрутизация РФ → `direct`, зарубежного трафика → мосты `eu_hub`).
-- `eu_hub` — чистый транзитный мост на `443/tcp` (без открытого `freedom`, только форвардинг в `exit_node` + блокирующий `freedom` с `firewall: [{action: "block", logLevel: "none"}]`).
+- `eu_hub` — чистый транзитный мост на `443/tcp` (без открытого `freedom`, только форвардинг в `exit_node` + блокирующий `freedom` с `firewall: [{action: "block", delay: 0, logLevel: "none"}]`).
 - `exit_node` — финальный выходной узел на `443/tcp` (только от разрешённых хабов → `freedom` + Anti-Abuse).
 
 **Стек:**
@@ -120,7 +120,7 @@
    - На `ru_hub` при одновременной работе `vless_tls` и Nginx (`vless_xhttp`) порт `443` занимает Xray и проксирует fallback на `127.0.0.1:8080` с `xver: 1`, а Nginx слушает `127.0.0.1:8080 proxy_protocol`. Без `vless_tls` порт `443 ssl` слушает напрямую Nginx (с `ssl_reject_handshake on` при поддержке версией Nginx). При чистом `vless_tls` (и на `eu_hub` в режиме `vision`, тогда как в `xhttp` `fallback80_needed=False`) поднимается `just1k-fallback80.conf` на `127.0.0.1:80` (HTTP/1.1) и `127.0.0.1:81` (`h2c` для ALPN `h2`).
    - `sync_xhttp_upstreams_conf` (`lib/common.sh`) строит `just1k-xhttp-upstreams.conf`, парся **уже записанный** `/usr/local/etc/xray/config.json`, поэтому порядок в `lib/builder.sh` нельзя менять: `config_builder.py` → `xray run -test` → запись `config.json` → `sync_xhttp_upstreams_conf` → `nginx -t`.
 5. **Zero-Leak, Zero-Trust, TLS мостов и связка `mark=255` ↔ `iptables`:**
-   - На `ru_hub` `outbounds[0]` обязан быть `just1k-wl-block` (блокирующий `freedom` с `firewall: [{action: "block", logLevel: "none"}]`): зарубежный трафик без моста блокируется, в `direct` идёт только RU-трафик (`geosite:category-ru`, `geosite:tld-ru`, `domain:ru/su/xn--p1ai`, `geoip:ru`).
+   - На `ru_hub` `outbounds[0]` обязан быть `just1k-wl-block` (блокирующий `freedom` с `firewall: [{action: "block", delay: 0, logLevel: "none"}]`): зарубежный трафик без моста блокируется, в `direct` идёт только RU-трафик (`geosite:category-ru`, `geosite:tld-ru`, `domain:ru/su/xn--p1ai`, `geoip:ru`).
    - На `eu_hub` открытый `freedom` запрещён (допустим только блокирующий `just1k-wl-block`); на `eu_hub` и `exit_node` порт `443` закрыт в UFW для мира (whitelist IP управляется ботом через `links.json`), а клиентские API-операции являются no-op.
    - `freedom`-outbounds в `config_builder.py` выставляют `sockopt.mark=255` и `domainStrategy=UseIPv4`; цепочка `JUST1KNODE-ANTIABUSE` в `lib/common.sh` дропает пакеты с `--mark 255` в приватные/loopback CIDR (защита от SSRF).
    - Для всех bridge-узлов обязателен FQDN в `sni` (голый IP отклоняется и в `schemas.py`, и в `config_builder.py`). Плечо `ru_hub` → `eu_hub` использует `alpn: ["h2", "http/1.1"]`, переключаемый транспорт (`vision` или `xhttp` `stream-one` + `xmux`) и uTLS `bridge_fp` (по умолчанию `hellochrome_155`, допустимы `hellochrome_155`/`chrome`/`firefox`); одинаковые bridge-соединения между `standard` и `bi` дедуплицируются; плечо `eu_hub` → `exit_node` всегда использует `vision`, `alpn: ["http/1.1"]` и `fingerprint: "unsafe"`.

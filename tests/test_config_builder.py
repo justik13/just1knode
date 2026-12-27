@@ -55,7 +55,7 @@ def _run_builder(
 def _is_blocking_freedom(ob: dict) -> bool:
     return (
         ob.get("protocol") == "freedom"
-        and (ob.get("settings") or {}).get("firewall") == [{"action": "block", "logLevel": "none"}]
+        and (ob.get("settings") or {}).get("firewall") == [{"action": "block", "delay": 0, "logLevel": "none"}]
     )
 
 

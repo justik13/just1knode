@@ -53,6 +53,7 @@ ensure_xray_stub_config() {
         "firewall": [
           {
             "action": "block",
+            "delay": 0,
             "logLevel": "none"
           }
         ]
@@ -216,6 +217,25 @@ _sync_all_role_certs() {
     deploy_certbot_renewal_hook 2>/dev/null || true
 }
 
+_write_applied_xray_hash() {
+    local hash_val="${1:-}"
+    [[ -n "$hash_val" ]] || return 0
+    local state_dir="${STATE_DIR:-/etc/just1knode}"
+    local applied_hash_file="${state_dir}/.applied_xray_hash"
+    mkdir -p "$state_dir" 2>/dev/null || true
+    if [[ -L "$applied_hash_file" ]]; then
+        warn "Обнаружен неожиданный symlink ${applied_hash_file} — удаление."
+        rm -f "$applied_hash_file" 2>/dev/null || true
+    fi
+    local tmp_hash
+    tmp_hash="$(mktemp "${state_dir}/.applied_xray_hash.XXXXXX" 2>/dev/null || true)"
+    if [[ -n "$tmp_hash" ]]; then
+        printf '%s\n' "$hash_val" > "$tmp_hash" 2>/dev/null || true
+        chmod 644 "$tmp_hash" 2>/dev/null || true
+        mv -f "$tmp_hash" "$applied_hash_file" 2>/dev/null || rm -f "$tmp_hash" 2>/dev/null || true
+    fi
+}
+
 apply_v2_hub_configuration() {
     local role
     role="$(get_state_val "role" "unconfigured")"
@@ -270,22 +290,6 @@ apply_v2_hub_configuration() {
                 fi
             done
         } | sha256sum 2>/dev/null | awk '{print $1}'
-    }
-
-    _write_applied_xray_hash() {
-        local hash_val="$1"
-        [[ -n "$hash_val" ]] || return 0
-        if [[ -L "$applied_hash_file" ]]; then
-            warn "Обнаружен неожиданный symlink ${applied_hash_file} — удаление."
-            rm -f "$applied_hash_file" 2>/dev/null || true
-        fi
-        local tmp_hash
-        tmp_hash="$(mktemp "${state_dir}/.applied_xray_hash.XXXXXX" 2>/dev/null || true)"
-        if [[ -n "$tmp_hash" ]]; then
-            printf '%s\n' "$hash_val" > "$tmp_hash" 2>/dev/null || true
-            chmod 644 "$tmp_hash" 2>/dev/null || true
-            mv -f "$tmp_hash" "$applied_hash_file" 2>/dev/null || rm -f "$tmp_hash" 2>/dev/null || true
-        fi
     }
 
     local prev_xray_cfg_bak=""

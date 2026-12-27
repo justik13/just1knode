@@ -81,7 +81,7 @@ cfg = {
         {
             "tag": "just1k-wl-api",
             "protocol": "freedom",
-            "settings": {"firewall": [{"action": "block", "logLevel": "none"}]}
+            "settings": {"firewall": [{"action": "block", "delay": 0, "logLevel": "none"}]}
         }
     ],
     "routing": {

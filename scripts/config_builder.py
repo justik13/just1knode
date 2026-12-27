@@ -380,7 +380,7 @@ def main():
             "protocol": "freedom",
             "settings": {
                 "firewall": [
-                    {"action": "block", "logLevel": "none"},
+                    {"action": "block", "delay": 0, "logLevel": "none"},
                 ]
             },
         }
