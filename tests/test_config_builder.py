@@ -52,6 +52,13 @@ def _run_builder(
     return xray_cfg, nginx_conf, meta
 
 
+def _is_blocking_freedom(ob: dict) -> bool:
+    return (
+        ob.get("protocol") == "freedom"
+        and (ob.get("settings") or {}).get("firewall") == [{"action": "block", "delay": 0, "logLevel": "none"}]
+    )
+
+
 def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path) -> None:
     c_std = str(uuid.uuid4())
     c_wi = str(uuid.uuid4())
@@ -123,9 +130,11 @@ def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path
     assert meta["nginx_needed"] is True
     assert cfg["routing"]["domainStrategy"] == "AsIs"
     assert cfg["outbounds"][0]["tag"] == "just1k-wl-block"
-    assert cfg["outbounds"][0]["protocol"] == "blackhole"
+    assert _is_blocking_freedom(cfg["outbounds"][0])
 
-    freedom_outs = [ob for ob in cfg["outbounds"] if ob.get("protocol") == "freedom"]
+    freedom_outs = [
+        ob for ob in cfg["outbounds"] if ob.get("protocol") == "freedom" and not _is_blocking_freedom(ob)
+    ]
     assert len(freedom_outs) == 1
     direct = freedom_outs[0]
     assert direct["tag"] == "just1k-wl-direct"
@@ -135,6 +144,7 @@ def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path
     bridge_outs = [ob for ob in cfg["outbounds"] if ob.get("tag", "").startswith("bridge-")]
     assert len(bridge_outs) == 2
     for ob in bridge_outs:
+        assert "allowInsecure" not in ob["streamSettings"]["tlsSettings"]
         assert ob["streamSettings"]["tlsSettings"]["fingerprint"] == "hellochrome_155"
         assert "vnext" not in ob["settings"]
         assert ob["settings"]["address"] in {"198.51.100.10", "198.51.100.20"}
@@ -142,6 +152,20 @@ def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path
         assert ob["settings"]["id"]
         assert ob["settings"]["encryption"] == "none"
         assert ob["settings"]["flow"] == "xtls-rprx-vision"
+
+    api_in = next(ib for ib in cfg["inbounds"] if ib.get("tag") == "just1k-wl-api-grpc")
+    assert api_in["settings"] == {"rewriteAddress": "127.0.0.1"}
+
+    socks_in = next(ib for ib in cfg["inbounds"] if ib.get("tag") == "just1k-probe-socks")
+    assert "accounts" not in socks_in["settings"]
+    assert socks_in["settings"]["users"]
+
+    for ib in cfg["inbounds"]:
+        if ib.get("protocol") == "vless":
+            assert "clients" not in ib["settings"]
+            assert isinstance(ib["settings"].get("users"), list)
+        if (ib.get("streamSettings") or {}).get("network") == "xhttp":
+            assert "scMaxConcurrentPosts" not in ib["streamSettings"]["xhttpSettings"]
 
     ports = [ib["port"] for ib in cfg["inbounds"] if "port" in ib]
     assert len(ports) == len(set(ports))
@@ -151,16 +175,12 @@ def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path
 def test_eu_hub_has_no_freedom_and_disables_utls_to_exit(tmp_path: Path) -> None:
     eu_self_uuid = str(uuid.uuid4())
     route_uuid = str(uuid.uuid4())
-    legacy_ru_uuid = str(uuid.uuid4())
     state = {
         "role": "eu_hub",
         "domain": "eu.example.net",
         "tunnel_uuid": eu_self_uuid,
     }
     links = {
-        "incoming_ru_hubs": [
-            {"code": "ru1", "uuid": legacy_ru_uuid, "route_user": "ru1@just1k"}
-        ],
         "routes": [
             {
                 "code": "fi1",
@@ -185,9 +205,10 @@ def test_eu_hub_has_no_freedom_and_disables_utls_to_exit(tmp_path: Path) -> None
 
     cfg, _, _ = _run_builder(tmp_path, state, links)
 
-    assert all(ob.get("protocol") != "freedom" for ob in cfg["outbounds"])
-    assert any(ob.get("protocol") == "blackhole" for ob in cfg["outbounds"])
+    assert all(_is_blocking_freedom(ob) for ob in cfg["outbounds"] if ob.get("protocol") == "freedom")
+    assert any(ob.get("tag") == "just1k-wl-block" and _is_blocking_freedom(ob) for ob in cfg["outbounds"])
     exit_ob = next(ob for ob in cfg["outbounds"] if ob.get("tag") == "exit-fi1")
+    assert "allowInsecure" not in exit_ob["streamSettings"]["tlsSettings"]
     assert exit_ob["streamSettings"]["tlsSettings"]["fingerprint"] == "unsafe"
     assert "vnext" not in exit_ob["settings"]
     assert exit_ob["settings"]["address"] == "203.0.113.10"
@@ -197,10 +218,10 @@ def test_eu_hub_has_no_freedom_and_disables_utls_to_exit(tmp_path: Path) -> None
     assert exit_ob["settings"]["flow"] == "xtls-rprx-vision"
 
     inbound = next(ib for ib in cfg["inbounds"] if ib.get("tag") == "inbound-tls")
-    client_ids = {c["id"] for c in inbound["settings"]["clients"]}
+    assert "clients" not in inbound["settings"]
+    client_ids = {c["id"] for c in inbound["settings"]["users"]}
     assert client_ids == {route_uuid}
     assert eu_self_uuid not in client_ids
-    assert legacy_ru_uuid not in client_ids
 
 
 def test_exit_node_uses_sockopt_domain_strategy_without_legacy_settings(tmp_path: Path) -> None:
@@ -216,12 +237,17 @@ def test_exit_node_uses_sockopt_domain_strategy_without_legacy_settings(tmp_path
     cfg, _, _ = _run_builder(tmp_path, state, links)
 
     assert cfg["routing"]["domainStrategy"] == "IPOnDemand"
-    freedom_outs = [ob for ob in cfg["outbounds"] if ob.get("protocol") == "freedom"]
+    freedom_outs = [
+        ob for ob in cfg["outbounds"] if ob.get("protocol") == "freedom" and not _is_blocking_freedom(ob)
+    ]
     assert len(freedom_outs) == 1
     direct = freedom_outs[0]
     assert direct["tag"] == "direct"
     assert direct.get("settings", {}) == {}
     assert direct["streamSettings"]["sockopt"] == {"domainStrategy": "UseIPv4", "mark": 255}
+    assert any(ob.get("tag") == "just1k-wl-block" and _is_blocking_freedom(ob) for ob in cfg["outbounds"])
 
     vless_in = next(ib for ib in cfg["inbounds"] if ib.get("tag") == "just1k-vless-direct")
+    assert "clients" not in vless_in["settings"]
+    assert isinstance(vless_in["settings"].get("users"), list)
     assert "sniffing" not in vless_in

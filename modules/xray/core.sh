@@ -137,6 +137,11 @@ update_xray_core() {
         set -e
 
         if [[ $restart_rc -eq 0 ]] && systemctl is-active --quiet xray; then
+            if [[ -f "$XRAY_CONFIG" ]] && declare -F _write_applied_xray_hash >/dev/null 2>&1; then
+                local _xray_cfg_hash=""
+                _xray_cfg_hash="$(sha256sum "$XRAY_CONFIG" 2>/dev/null | awk '{print $1}' || true)"
+                [[ -n "$_xray_cfg_hash" ]] && _write_applied_xray_hash "$_xray_cfg_hash"
+            fi
             if ! ensure_xray_api_healthy; then
                 warn "Внимание: служба xray-api не смогла запуститься после перезапуска Xray!"
             fi
@@ -268,7 +273,7 @@ update_xray_geodata() {
         return 1
     fi
 
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray 2>/dev/null; then
+    if [[ "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" != "1" ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray 2>/dev/null; then
         if ! systemctl restart xray 2>/dev/null || ! systemctl is-active --quiet xray 2>/dev/null; then
             for dest_name in geoip.dat geosite.dat; do
                 [[ -f "${bak_dir}/${dest_name}" ]] && install -m 644 "${bak_dir}/${dest_name}" "${asset_dir}/${dest_name}" 2>/dev/null || true
@@ -802,9 +807,23 @@ update_node_post() {
     local role
     role="$(get_state_val "role" "unconfigured")"
 
+    local has_xray="0"
+    if [[ "$role" == "ru_hub" || "$role" == "eu_hub" || "$role" == "exit_node" ]] || [[ -x "${XRAY_BIN:-/usr/local/bin/xray}" && -f "${XRAY_CONFIG:-/usr/local/etc/xray/config.json}" ]]; then
+        has_xray="1"
+    fi
+
+    local defer_xray_restart="0"
+    if [[ "$target" == "all" && "$has_xray" == "1" && -x "${XRAY_BIN:-/usr/local/bin/xray}" ]]; then
+        local cur_xray_ver=""
+        cur_xray_ver="$("${XRAY_BIN:-/usr/local/bin/xray}" version 2>/dev/null | awk 'NR==1 {print $2}' || true)"
+        if [[ -n "$cur_xray_ver" && "$cur_xray_ver" != "$XRAY_VERSION_PINNED" ]] && systemctl is-active --quiet xray 2>/dev/null; then
+            defer_xray_restart="1"
+        fi
+    fi
+
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" || "$role" == "exit_node" ]]; then
         if declare -F heal_v2_role_config >/dev/null 2>&1; then
-            heal_v2_role_config
+            JUST1KNODE_DEFER_XRAY_RESTART="$defer_xray_restart" heal_v2_role_config
         fi
     else
         if declare -F setup_base_api_nginx >/dev/null 2>&1 && [[ -f "${XRAY_API_CONFIG_ENV:-/etc/xray-api/config.env}" ]]; then
@@ -823,15 +842,17 @@ update_node_post() {
         harden_node_permissions || true
     fi
 
-    local has_xray="0"
-    if [[ "$role" == "ru_hub" || "$role" == "eu_hub" || "$role" == "exit_node" ]] || [[ -x "${XRAY_BIN:-/usr/local/bin/xray}" && -f "${XRAY_CONFIG:-/usr/local/etc/xray/config.json}" ]]; then
-        has_xray="1"
-    fi
-
     if [[ "$target" == "all" && "$has_xray" == "1" ]]; then
-        update_xray_core
-        if [[ "$role" == "ru_hub" ]]; then
-            update_xray_geodata --quiet || true
+        if [[ "$defer_xray_restart" == "1" ]]; then
+            if [[ "$role" == "ru_hub" ]]; then
+                JUST1KNODE_DEFER_XRAY_RESTART="1" update_xray_geodata --quiet || true
+            fi
+            update_xray_core
+        else
+            update_xray_core
+            if [[ "$role" == "ru_hub" ]]; then
+                update_xray_geodata --quiet || true
+            fi
         fi
     fi
     deploy_geodata_update_timer "${role:-unconfigured}" || true
