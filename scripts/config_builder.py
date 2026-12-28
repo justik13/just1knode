@@ -706,6 +706,48 @@ def main():
                 bi_loc_inbounds_by_target.setdefault(target_bridge, []).append(r_tag)
                 location_nginx_routes.append((r_path, f"xray_xhttp_loc_{loc_slug}", spec_eff))
 
+        # Персональные XHTTP-входы для авто-карточек БИ (подмножества выходных нод, задаваемые ботом)
+        VALID_BI_PRESET_SLOTS = ("primary", "backup", "backup2")
+        bi_preset_inbounds_by_slot = {}
+        preset_pools_raw = bi_cfg.get("preset_pools") if isinstance(bi_cfg.get("preset_pools"), list) else []
+        if "cdn_yandex" in active_cdns and preset_pools_raw:
+            ya_sp = cdn_provider_specs["cdn_yandex"]
+            ya_mod = modules.get("cdn_yandex", {})
+            ya_spec_eff = dict(ya_sp)
+            if isinstance(ya_mod, dict) and ya_mod.get("xPaddingPlacement"):
+                ya_spec_eff["xPaddingPlacement"] = str(ya_mod["xPaddingPlacement"])
+            seen_preset_slots = set()
+            for pp in preset_pools_raw:
+                if not isinstance(pp, dict):
+                    continue
+                p_slot = str(pp.get("slot") or "").strip().lower()
+                if p_slot not in VALID_BI_PRESET_SLOTS or p_slot in seen_preset_slots:
+                    continue
+                raw_codes = pp.get("exit_codes")
+                if not isinstance(raw_codes, list):
+                    continue
+                clean_codes = list(dict.fromkeys(
+                    c for c in (clean_code(rc, "") for rc in raw_codes) if c
+                ))
+                if not clean_codes:
+                    continue
+                seen_preset_slots.add(p_slot)
+                loc_slug = f"preset_{p_slot}__cdn_yandex"
+                p_tag = f"just1k-wl-inbound-{loc_slug}"
+                while next_port in used_ports:
+                    next_port += 1
+                p_port = next_port
+                used_ports.add(p_port)
+                p_path = f"{secret_base}/{ya_sp['subpath']}/preset_{p_slot}"
+                if not p_path.startswith("/"):
+                    p_path = "/" + p_path
+                cfg["inbounds"].append(
+                    build_xhttp_inbound(p_tag, p_port, p_path, ya_spec_eff, active_clients_list(wl_clients, "", revoked_wl))
+                )
+                bi_inbounds.append(p_tag)
+                bi_preset_inbounds_by_slot[p_slot] = (p_tag, clean_codes)
+                location_nginx_routes.append((p_path, f"xray_xhttp_loc_{loc_slug}", ya_spec_eff))
+
         # Выход в Рунет (ТОЛЬКО для RU-сегмента и строго по российским доменам; резолв строго IPv4 через sockopt.domainStrategy)
         ru_domains = [
             "geosite:category-ru", "geosite:tld-ru",
@@ -908,6 +950,21 @@ def main():
                 bi_pref = bi_default_by_loc.get(b_code) or bi_default_tag
                 target_kw = _route_target_for_tags(f"bal-bi-{b_code}", target_tags, "just1k-wl-block", bi_pref)
                 rules.append({"type": "field", "inboundTag": loc_tags, **target_kw})
+
+        # Персональные правила для подмножеств выходных нод авто-карточек БИ (при пустом пересечении — откат на bal-bi-default)
+        for p_slot, (p_tag, p_codes) in bi_preset_inbounds_by_slot.items():
+            pool_tags = []
+            for ec in p_codes:
+                for bt in bi_tags_by_loc.get(ec, []):
+                    if bt not in pool_tags:
+                        pool_tags.append(bt)
+            if pool_tags:
+                pool_pref = next(
+                    (bi_default_by_loc[ec] for ec in p_codes if ec in bi_default_by_loc and bi_default_by_loc[ec] in pool_tags),
+                    pool_tags[0],
+                )
+                target_kw = _route_target_for_tags(f"bal-bi-preset_{p_slot}", pool_tags, bi_default_tag or "just1k-wl-block", pool_pref)
+                rules.append({"type": "field", "inboundTag": [p_tag], **target_kw})
 
         # Zero-Trust Fallback: иностранный трафик без моста ИДЁТ В BLACKHOLE, НИКОГДА НЕ В DIRECT!
         if std_inbounds:
