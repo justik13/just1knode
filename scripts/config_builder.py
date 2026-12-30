@@ -172,6 +172,7 @@ def is_valid_nginx_path(val):
 
 
 _VALID_BRIDGE_TRANSPORTS = frozenset({"vision", "xhttp"})
+_VALID_BRIDGE_DIRECTIONS = frozenset({"forward", "reverse"})
 _VALID_BRIDGE_FPS = frozenset({"hellochrome_155", "chrome", "firefox"})
 _DEFAULT_BRIDGE_XHTTP_XMUX = {
     "maxConcurrency": "16-32",
@@ -184,6 +185,11 @@ _DEFAULT_BRIDGE_XHTTP_XMUX = {
 def normalize_bridge_transport(val):
     s = str(val or "").strip().lower()
     return s if s in _VALID_BRIDGE_TRANSPORTS else "vision"
+
+
+def normalize_bridge_direction(val):
+    s = str(val or "").strip().lower()
+    return s if s in _VALID_BRIDGE_DIRECTIONS else "forward"
 
 
 def normalize_bridge_fp(val):
@@ -588,6 +594,7 @@ def main():
         used_ports = set()
         used_ports.update({ib.get("port") for ib in cfg["inbounds"] if ib.get("port")})
 
+        direct_inbound = None
         if has_vless_tls:
             c_file, k_file = cert_pair(domain)
             will_need_nginx = has_xhttp
@@ -604,7 +611,7 @@ def main():
             fb_obj = {"dest": fb_dest}
             if will_need_nginx:
                 fb_obj["xver"] = 1
-            cfg["inbounds"].append({
+            direct_inbound = {
                 "tag": "just1k-vless-direct",
                 "listen": "0.0.0.0",
                 "port": 443,
@@ -616,7 +623,8 @@ def main():
                 },
                 "streamSettings": ss_tls,
                 "sniffing": {"enabled": True, "destOverride": ["tls", "http", "quic"], "routeOnly": True},
-            })
+            }
+            cfg["inbounds"].append(direct_inbound)
             std_inbounds.append("just1k-vless-direct")
 
         # CDN XHTTP инбаунды (БИ)
@@ -763,6 +771,19 @@ def main():
         })
 
         def _bridge_conn_signature(peer):
+            direction = normalize_bridge_direction(peer.get("direction"))
+            uid = str(peer.get("uuid") or "").strip().lower()
+            if direction == "reverse":
+                return (
+                    direction,
+                    str(peer.get("ip") or "").strip(),
+                    443,
+                    str(peer.get("sni") or "").strip().lower(),
+                    uid,
+                    "vision",
+                    "",
+                    "",
+                )
             try:
                 p_port = int(peer.get("port") or 443)
             except (TypeError, ValueError):
@@ -770,14 +791,42 @@ def main():
             tr = normalize_bridge_transport(peer.get("transport"))
             xp = normalize_bridge_xhttp_path(peer.get("xhttp_path") or peer.get("path") or "") if tr == "xhttp" else ""
             return (
+                direction,
                 str(peer.get("ip") or "").strip(),
                 p_port,
                 str(peer.get("sni") or "").strip().lower(),
-                str(peer.get("uuid") or "").strip().lower(),
+                uid,
                 tr,
                 xp,
                 normalize_bridge_fp(peer.get("fp") or peer.get("bridge_fp")),
             )
+
+        reverse_bridge_tags = set()
+        seen_reverse_uuids = set()
+
+        def _register_ru_bridge(ob_tag, peer):
+            direction = normalize_bridge_direction(peer.get("direction"))
+            if direction == "reverse":
+                if direct_inbound is None:
+                    return False
+                uid = str(peer.get("uuid") or "").strip().lower()
+                if not is_valid_uuid(uid) or uid in seen_reverse_uuids or ob_tag in reverse_bridge_tags:
+                    return False
+                seen_reverse_uuids.add(uid)
+                reverse_bridge_tags.add(ob_tag)
+                direct_inbound["settings"]["users"].append({
+                    "id": uid,
+                    "email": f"{ob_tag}:revbridge",
+                    "flow": "xtls-rprx-vision",
+                    "level": 1,
+                    "reverse": {"tag": ob_tag},
+                })
+                return True
+            ob = build_bridge_outbound(ob_tag, peer)
+            if ob is None:
+                return False
+            cfg["outbounds"].append(ob)
+            return True
 
         # Outbounds для Стандарта (std_bridges)
         std_outbounds = {}
@@ -795,8 +844,7 @@ def main():
             ob_tag = f"bridge-std-{p_code}"
             if p_code in std_outbounds:
                 continue
-            ob = build_bridge_outbound(ob_tag, p)
-            if ob is None:
+            if not _register_ru_bridge(ob_tag, p):
                 continue
             p_ip = str(p.get("ip") or "").strip().lower()
             if p_ip:
@@ -805,7 +853,6 @@ def main():
             std_sig_to_tag[_bridge_conn_signature(p)] = ob_tag
             std_tags_by_loc.setdefault(loc_key, []).append(ob_tag)
             std_all_tags.append(ob_tag)
-            cfg["outbounds"].append(ob)
             if p.get("is_default") and loc_key not in std_default_by_loc:
                 std_default_by_loc[loc_key] = ob_tag
             if not std_default_tag or p.get("is_default"):
@@ -831,10 +878,8 @@ def main():
                 ob_tag = reused_tag
             else:
                 ob_tag = f"bridge-bi-{p_code}"
-                ob = build_bridge_outbound(ob_tag, p)
-                if ob is None:
+                if not _register_ru_bridge(ob_tag, p):
                     continue
-                cfg["outbounds"].append(ob)
             p_ip = str(p.get("ip") or "").strip().lower()
             if p_ip:
                 bi_eu_ips.add(p_ip)
@@ -859,11 +904,18 @@ def main():
             ob_tag = f"bridge-probe-{p_code}"
             if ob_tag in probe_only_tags:
                 continue
-            ob = build_bridge_outbound(ob_tag, p)
-            if ob is None:
+            if not _register_ru_bridge(ob_tag, p):
                 continue
             probe_only_tags.append(ob_tag)
-            cfg["outbounds"].append(ob)
+
+        if reverse_bridge_tags:
+            cfg["policy"]["levels"]["1"] = {
+                "handshake": 10,
+                "connIdle": 300,
+                "uplinkOnly": 1,
+                "downlinkOnly": 1,
+                "bufferSize": 128,
+            }
 
         all_probe_tags = list(dict.fromkeys(list(std_outbounds.values()) + list(bi_outbounds.values()) + probe_only_tags))
         probe_rules = []
@@ -992,12 +1044,23 @@ def main():
 
         if balancers:
             cfg["routing"]["balancers"] = balancers
-            cfg["observatory"] = {
-                "subjectSelector": sorted(observed_tags),
-                "probeURL": "https://www.google.com/generate_204",
-                "probeInterval": "120s",
-                "enableConcurrency": False,
-            }
+            if observed_tags & reverse_bridge_tags:
+                cfg["burstObservatory"] = {
+                    "subjectSelector": sorted(observed_tags),
+                    "pingConfig": {
+                        "destination": "https://www.google.com/generate_204",
+                        "interval": "120s",
+                        "sampling": 2,
+                        "timeout": "5s",
+                    },
+                }
+            else:
+                cfg["observatory"] = {
+                    "subjectSelector": sorted(observed_tags),
+                    "probeURL": "https://www.google.com/generate_204",
+                    "probeInterval": "120s",
+                    "enableConcurrency": False,
+                }
 
         cfg["routing"]["rules"] = rules
 
@@ -1341,6 +1404,42 @@ def main():
                     "user": list(dict.fromkeys(r_users)),
                     "outboundTag": target_tag,
                 })
+
+        seen_rev_out_tags = set()
+        seen_rev_in_tags = set()
+        for idx, rt in enumerate(links.get("reverse_targets") or []):
+            if not isinstance(rt, dict):
+                continue
+            target_tag = None
+            if rt.get("exit_id") and str(rt["exit_id"]).strip() in exit_by_id:
+                target_tag = exit_by_id[str(rt["exit_id"]).strip()]
+            elif rt.get("exit_code"):
+                cand_code = clean_code(rt["exit_code"], "")
+                cand_tag = f"exit-{cand_code}"
+                target_tag = cand_tag if cand_tag in seen_exits else exit_by_code.get(cand_code)
+            if not target_tag or target_tag not in seen_exits:
+                continue
+            rt_code = clean_code(rt.get("code"), f"rev{idx+1}")
+            ob_tag = f"rev-out-{rt_code}"
+            in_tag = f"rev-in-{rt_code}"
+            if ob_tag in seen_rev_out_tags or in_tag in seen_rev_in_tags:
+                continue
+            rt_peer = dict(rt)
+            rt_peer["transport"] = "vision"
+            rt_peer.pop("xhttp_path", None)
+            rt_peer.pop("path", None)
+            ob = build_bridge_outbound(ob_tag, rt_peer, flow="xtls-rprx-vision", use_utls=True)
+            if ob is None:
+                continue
+            ob["settings"]["reverse"] = {"tag": in_tag}
+            seen_rev_out_tags.add(ob_tag)
+            seen_rev_in_tags.add(in_tag)
+            cfg["outbounds"].append(ob)
+            route_rules.append({
+                "type": "field",
+                "inboundTag": [in_tag],
+                "outboundTag": target_tag,
+            })
 
         cfg["outbounds"].extend([
             build_block_outbound("just1k-wl-block"),

@@ -156,6 +156,7 @@ class BridgeSpec(BaseModel):
     transport: Optional[Literal["vision", "xhttp"]] = None
     xhttp_path: Optional[str] = Field(default=None, max_length=128)
     fp: Optional[Literal["hellochrome_155", "chrome", "firefox"]] = None
+    direction: Optional[Literal["forward", "reverse"]] = None
 
     @model_validator(mode="after")
     def validate_bridge(self) -> "BridgeSpec":
@@ -173,8 +174,32 @@ class BridgeSpec(BaseModel):
                 self.xhttp_path = validate_secret_path_strict(
                     cleaned_xp, field_name="xhttp_path", max_len=128
                 )
-        if self.transport == "xhttp" and not self.xhttp_path:
+        if self.direction == "reverse":
+            if self.transport == "xhttp":
+                raise ValueError("reverse bridge does not support 'xhttp' transport")
+            self.xhttp_path = None
+        elif self.transport == "xhttp" and not self.xhttp_path:
             raise ValueError("xhttp_path is required when bridge transport is 'xhttp'")
+        return self
+
+
+class ReverseTargetSpec(BaseModel):
+    code: str = Field(..., min_length=1, max_length=48, pattern=r"^[a-zA-Z0-9_-]+$")
+    ip: str
+    port: int = Field(default=443, ge=1, le=65535)
+    sni: str
+    uuid: str
+    exit_id: Optional[str] = Field(default=None, max_length=64)
+    exit_code: str = Field(..., min_length=1, max_length=48, pattern=r"^[a-zA-Z0-9_-]+$")
+    fp: Optional[Literal["hellochrome_155", "chrome", "firefox"]] = None
+
+    @model_validator(mode="after")
+    def validate_reverse_target(self) -> "ReverseTargetSpec":
+        self.ip = _validate_ipv4_strict(self.ip)
+        self.sni = _validate_fqdn_strict(self.sni)
+        self.uuid = _validate_uuid_strict(self.uuid)
+        self.code = self.code.strip().lower()
+        self.exit_code = self.exit_code.strip().lower()
         return self
 
 
@@ -250,6 +275,7 @@ class NodeLinksUpdateRequest(BaseModel):
     allowed_hub_ips: Optional[List[str]] = None
     incoming_hubs: Optional[List[IncomingHubSpec]] = None
     routes: Optional[List[HubRouteSpec]] = None
+    reverse_targets: Optional[List[ReverseTargetSpec]] = None
 
     @model_validator(mode="after")
     def validate_ip_lists(self) -> "NodeLinksUpdateRequest":

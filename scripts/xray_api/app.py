@@ -1196,6 +1196,17 @@ def _get_probe_socks_config() -> tuple[int | None, set[str]]:
             for ob in (cfg.get("outbounds") or [])
             if isinstance(ob, dict) and ob.get("tag")
         }
+        for ib in cfg.get("inbounds") or []:
+            if not isinstance(ib, dict):
+                continue
+            ib_settings = ib.get("settings")
+            if not isinstance(ib_settings, dict):
+                continue
+            for u in ib_settings.get("users") or []:
+                if isinstance(u, dict) and isinstance(u.get("reverse"), dict):
+                    rev_tag = str(u["reverse"].get("tag") or "").strip()
+                    if rev_tag:
+                        outbound_tags.add(rev_tag)
         return socks_port, outbound_tags
     except Exception:
         return None, set()
@@ -1227,6 +1238,7 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
                 str(item.get("xhttp_path") or item.get("path") or "").strip(),
                 str(item.get("fp") or item.get("bridge_fp") or "").strip().lower(),
                 str(item.get("uuid") or "").strip().lower(),
+                str(item.get("direction") or "forward").strip().lower(),
             )
             entry = targets_by_ip.get(ip)
             if entry is None:
@@ -2589,6 +2601,8 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
             }
             merged_users: Dict[str, Dict[str, int]] = {}
             for raw_email, st_vals in users_stats.items():
+                if raw_email.endswith(":revbridge"):
+                    continue
                 up_v = int((st_vals or {}).get("uplink", 0) or 0)
                 dn_v = int((st_vals or {}).get("downlink", 0) or 0)
                 if raw_email.endswith(":std"):
