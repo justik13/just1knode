@@ -430,7 +430,7 @@ def main():
             },
         }
 
-    def build_bridge_outbound(ob_tag, peer, flow="xtls-rprx-vision", use_utls=True):
+    def build_bridge_outbound(ob_tag, peer, flow="xtls-rprx-vision", use_utls=True, alpn=None):
         ip = str(peer.get("ip") or "").strip()
         uid = str(peer.get("uuid") or "").strip()
         sni = str(peer.get("sni") or "").strip()
@@ -449,7 +449,7 @@ def main():
         transport = normalize_bridge_transport(peer.get("transport")) if use_utls else "vision"
         tls_cfg = {
             "serverName": sni,
-            "alpn": ["h2", "http/1.1"] if use_utls else ["http/1.1"],
+            "alpn": list(alpn) if alpn else (["h2", "http/1.1"] if use_utls else ["http/1.1"]),
         }
         if use_utls:
             tls_cfg["fingerprint"] = normalize_bridge_fp(peer.get("fp") or peer.get("bridge_fp"))
@@ -1053,8 +1053,8 @@ def main():
                     "subjectSelector": sorted(observed_tags),
                     "pingConfig": {
                         "destination": "https://www.google.com/generate_204",
-                        "interval": "120s",
-                        "sampling": 2,
+                        "interval": "60s",
+                        "sampling": 1,
                         "timeout": "5s",
                     },
                 }
@@ -1432,7 +1432,13 @@ def main():
             rt_peer["transport"] = "vision"
             rt_peer.pop("xhttp_path", None)
             rt_peer.pop("path", None)
-            ob = build_bridge_outbound(ob_tag, rt_peer, flow="xtls-rprx-vision", use_utls=True)
+            ob = build_bridge_outbound(
+                ob_tag,
+                rt_peer,
+                flow="xtls-rprx-vision",
+                use_utls=True,
+                alpn=["http/1.1"],
+            )
             if ob is None:
                 continue
             ob["settings"]["reverse"] = {"tag": in_tag}

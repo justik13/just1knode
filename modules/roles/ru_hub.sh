@@ -30,8 +30,10 @@ print("  [Админка links.json — Стандарт (VLESS TLS)]:")
 if std:
     for i, p in enumerate(std, 1):
         mark = " ★ default" if p.get("is_default") else ""
-        rev = " ⇐ reverse" if str(p.get("direction") or "").strip().lower() == "reverse" else ""
-        print(f"    {i}. [{p.get('code', '-')}] {p.get('ip', '-')}:{p.get('port', 443)} (SNI: {p.get('sni', '-')}){rev}{mark}")
+        if str(p.get("direction") or "").strip().lower() == "reverse":
+            print(f"    {i}. [{p.get('code', '-')}] {p.get('ip', '-')} (SNI: {p.get('sni', '-')}) ⇐ reverse :443{mark}")
+        else:
+            print(f"    {i}. [{p.get('code', '-')}] {p.get('ip', '-')}:{p.get('port', 443)} (SNI: {p.get('sni', '-')}){mark}")
 else:
     print("    ⚪ Не задано")
 
@@ -39,8 +41,10 @@ print("  [Админка links.json — Белый Интернет (XHTTP + CDN
 if bi:
     for i, p in enumerate(bi, 1):
         mark = " ★ default" if p.get("is_default") else ""
-        rev = " ⇐ reverse" if str(p.get("direction") or "").strip().lower() == "reverse" else ""
-        print(f"    {i}. [{p.get('code', '-')}] {p.get('ip', '-')}:{p.get('port', 443)} (SNI: {p.get('sni', '-')}){rev}{mark}")
+        if str(p.get("direction") or "").strip().lower() == "reverse":
+            print(f"    {i}. [{p.get('code', '-')}] {p.get('ip', '-')} (SNI: {p.get('sni', '-')}) ⇐ reverse :443{mark}")
+        else:
+            print(f"    {i}. [{p.get('code', '-')}] {p.get('ip', '-')}:{p.get('port', 443)} (SNI: {p.get('sni', '-')}){mark}")
 else:
     print("    ⚪ Не задано")
 

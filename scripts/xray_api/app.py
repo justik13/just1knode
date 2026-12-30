@@ -2444,6 +2444,37 @@ def get_node_status_endpoint(_: bool = Depends(verify_api_key)) -> Dict[str, Any
     return _build_node_status_payload(include_health_fields=False)
 
 
+def _collect_bridge_sigs_by_ip(links: Dict[str, Any]) -> Dict[str, frozenset[tuple[str, ...]]]:
+    """Return normalized bridge connection signatures grouped by IP across all link buckets."""
+    grouped: Dict[str, set[tuple[str, ...]]] = {}
+    std_cfg = links.get("standard") if isinstance(links.get("standard"), dict) else {}
+    bi_cfg = links.get("bi") if isinstance(links.get("bi"), dict) else {}
+    for items in (std_cfg.get("bridges"), bi_cfg.get("bridges"), links.get("probe_bridges")):
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ip = str(item.get("ip") or "").strip()
+            if not ip:
+                continue
+            direction = str(item.get("direction") or "forward").strip().lower()
+            port = "443" if direction == "reverse" else str(item.get("port") or 443).strip()
+            transport = "vision" if direction == "reverse" else str(item.get("transport") or "vision").strip().lower()
+            xhttp_path = "" if direction == "reverse" else str(item.get("xhttp_path") or item.get("path") or "").strip()
+            sig = (
+                direction,
+                port,
+                str(item.get("sni") or "").strip().lower(),
+                transport,
+                xhttp_path,
+                str(item.get("fp") or item.get("bridge_fp") or "").strip().lower(),
+                str(item.get("uuid") or "").strip().lower(),
+            )
+            grouped.setdefault(ip, set()).add(sig)
+    return {ip: frozenset(sigs) for ip, sigs in grouped.items()}
+
+
 @app.put("/v1/node/links")
 def update_node_links(
     req: NodeLinksUpdateRequest,
@@ -2455,12 +2486,16 @@ def update_node_links(
     payload = req.model_dump(exclude_none=True)
 
     lp = _links_file_path()
+    existing_raw: Any = None
+    existing_parse_ok = False
     existing_matches = False
     if lp.exists():
         try:
             existing_raw = json.loads(lp.read_text(encoding="utf-8"))
-            if isinstance(existing_raw, dict) and existing_raw == payload:
-                existing_matches = True
+            if isinstance(existing_raw, dict):
+                existing_parse_ok = True
+                if existing_raw == payload:
+                    existing_matches = True
         except Exception:
             existing_matches = False
 
@@ -2499,6 +2534,23 @@ def update_node_links(
         ) from exc
 
     queued = _write_apply_pending("links_updated")
+    if role == "ru_hub" and not existing_matches:
+        if existing_parse_ok and isinstance(existing_raw, dict):
+            old_sigs = _collect_bridge_sigs_by_ip(existing_raw)
+            new_sigs = _collect_bridge_sigs_by_ip(payload)
+            stale_ips = {
+                ip
+                for ip in (set(old_sigs) | set(new_sigs))
+                if old_sigs.get(ip) != new_sigs.get(ip)
+            }
+            with _bridge_health_lock:
+                for stale_ip in stale_ips:
+                    _bridge_health_state.pop(stale_ip, None)
+                    _bridge_probe_backoff_state.pop(stale_ip, None)
+        else:
+            with _bridge_health_lock:
+                _bridge_health_state.clear()
+                _bridge_probe_backoff_state.clear()
     return {
         "status": "ok",
         "role": role,
