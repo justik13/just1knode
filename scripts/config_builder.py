@@ -802,7 +802,11 @@ def main():
             )
 
         reverse_bridge_tags = set()
-        seen_reverse_uuids = set()
+        seen_reverse_uuids = {
+            str(u.get("id") or "").strip().lower()
+            for u in ((direct_inbound.get("settings") or {}).get("users") or [])
+            if isinstance(u, dict) and u.get("id")
+        } if direct_inbound is not None else set()
 
         def _register_ru_bridge(ob_tag, peer):
             direction = normalize_bridge_direction(peer.get("direction"))

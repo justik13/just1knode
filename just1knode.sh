@@ -981,36 +981,60 @@ run_doctor() {
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
         log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
         local bridge_probe_res
-        bridge_probe_res=$(python3 - "${LINKS_FILE:-/etc/just1knode/links.json}" <<'PYEOF' 2>/dev/null || true
+        bridge_probe_res=$(python3 - "${LINKS_FILE:-/etc/just1knode/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
 import json, os, socket, ssl, sys, time
 links_path = sys.argv[1]
+node_role = sys.argv[2] if len(sys.argv) > 2 else ""
 targets = []
+reverse_ru_bridges = []
 if os.path.exists(links_path):
     try:
         links = json.load(open(links_path, encoding="utf-8"))
-        link_groups = [
-            ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
-            ("bi", ((links.get("bi") or {}).get("bridges") if isinstance(links.get("bi"), dict) else None)),
-            ("bridges", links.get("bridges")),
-            ("exit_nodes", links.get("exit_nodes")),
-        ]
+        if node_role == "ru_hub":
+            link_groups = [
+                ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
+                ("bi", ((links.get("bi") or {}).get("bridges") if isinstance(links.get("bi"), dict) else None)),
+            ]
+        else:
+            link_groups = [
+                ("exit_nodes", links.get("exit_nodes")),
+                ("reverse_targets", links.get("reverse_targets")),
+            ]
         seen_link_keys = set()
+        seen_rev_keys = set()
         for bucket, items in link_groups:
             for item in (items or []):
-                if isinstance(item, dict) and item.get("ip"):
-                    k_tp = (str(item["ip"]).strip(), int(item.get("port") or 443), str(item.get("sni") or "").strip())
-                    if k_tp in seen_link_keys:
-                        continue
-                    seen_link_keys.add(k_tp)
-                    targets.append((
-                        item.get("name") or item.get("code") or bucket,
-                        item.get("code") or bucket,
-                        k_tp[0],
-                        k_tp[1],
-                        k_tp[2],
-                    ))
+                if not isinstance(item, dict) or not item.get("ip"):
+                    continue
+                ip = str(item["ip"]).strip()
+                port = int(item.get("port") or 443)
+                sni = str(item.get("sni") or "").strip()
+                if node_role == "ru_hub" and str(item.get("direction") or "").strip().lower() == "reverse":
+                    rk = (ip, sni)
+                    if rk not in seen_rev_keys:
+                        seen_rev_keys.add(rk)
+                        reverse_ru_bridges.append((
+                            item.get("name") or item.get("code") or bucket,
+                            item.get("code") or bucket,
+                            ip,
+                            port,
+                        ))
+                    continue
+                k_tp = (ip, port, sni)
+                if k_tp in seen_link_keys:
+                    continue
+                seen_link_keys.add(k_tp)
+                targets.append((
+                    item.get("name") or item.get("code") or bucket,
+                    item.get("code") or bucket,
+                    k_tp[0],
+                    k_tp[1],
+                    k_tp[2],
+                ))
     except Exception:
         pass
+for name, code, ip, port in reverse_ru_bridges:
+    print(f"REV\t{name}\t{code}\t{ip}\t{port}\treverse")
 ssl_ctx = ssl.create_default_context()
 for name, code, ip, port, sni in targets:
     t0 = time.perf_counter()
@@ -1031,6 +1055,8 @@ PYEOF
             while IFS=$'\t' read -r p_stat p_name p_code p_ip p_port p_val; do
                 if [[ "$p_stat" == "OK" ]]; then
                     echo -e "  ${GREEN}✔${NC} Мост '$p_name' ($p_code: $p_ip:$p_port) доступен (TLS RTT: ${p_val}ms)"
+                elif [[ "$p_stat" == "REV" ]]; then
+                    echo -e "  ${CYAN}⇐${NC} Обратный мост '$p_name' ($p_code: $p_ip) — входящий от EU Hub на :443 (статус см. bridge_health)"
                 else
                     echo -e "  ${RED}✗${NC} Мост '$p_name' ($p_code: $p_ip:$p_port) НЕ ОТВЕЧАЕТ (${p_val:-timeout})!"
                     failed=$((failed + 1))

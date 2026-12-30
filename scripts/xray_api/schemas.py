@@ -233,9 +233,29 @@ class HubRouteSpec(BaseModel):
         return self
 
 
+class BiPresetPoolSpec(BaseModel):
+    slot: Literal["primary", "backup", "backup2"]
+    exit_codes: List[str] = Field(default_factory=list, max_length=64)
+
+    @field_validator("exit_codes")
+    @classmethod
+    def validate_exit_codes(cls, value: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            code = str(raw or "").strip().lower()
+            if not code or len(code) > 48 or not re.fullmatch(r"^[a-z0-9_-]+$", code):
+                raise ValueError(f"Invalid preset pool exit_code: {raw!r}")
+            if code not in seen:
+                seen.add(code)
+                cleaned.append(code)
+        return cleaned
+
+
 class NodeLinksSectionSpec(BaseModel):
     bridges: List[BridgeSpec] = Field(default_factory=list)
     locations: List[Dict[str, Any]] = Field(default_factory=list)
+    preset_pools: Optional[List[BiPresetPoolSpec]] = None
     secret_base_path: Optional[str] = Field(default=None, max_length=128)
 
     @field_validator("secret_base_path")

@@ -84,6 +84,11 @@ if not ips:
 else:
     for i, ip in enumerate(ips, 1):
         print(f"    {i}. {ip}")
+rev_targets = [rt for rt in (lk.get("reverse_targets") or []) if isinstance(rt, dict)]
+if rev_targets:
+    print("\n  Обратные мосты к РУ ХАБам (VLESS Reverse, исходящие с этого узла):")
+    for i, rt in enumerate(rev_targets, 1):
+        print(f"    {i}. [{rt.get('code', '-')}] -> {rt.get('ip', '-')}:{rt.get('port', 443)} (SNI: {rt.get('sni', '-')}, exit: {rt.get('exit_code', '-')})")
 PYEOF
     echo ""
     echo -e "  ${DIM:-}Белый список управляется централизованно через админку бота (PUT /v1/node/links).${NC}\n"
@@ -259,12 +264,12 @@ eu_hub_menu() {
     init_state_dir
     while true; do
         clear
-        local domain relay_port bridge_transport bridge_fp counts exits_cnt ru_cnt mod_cnt
+        local domain relay_port bridge_transport bridge_fp counts exits_cnt ru_cnt rev_cnt mod_cnt
         domain="$(get_state_val "domain" "-")"
         relay_port="$(_eu_hub_get_relay_port)"
         bridge_transport="$(_eu_hub_get_bridge_transport)"
         bridge_fp="$(_eu_hub_get_bridge_fp)"
-        counts="$(python3 - "${LINKS_FILE:-${STATE_DIR:-/etc/just1knode}/links.json}" <<'PYEOF' 2>/dev/null || echo "0|0"
+        counts="$(python3 - "${LINKS_FILE:-${STATE_DIR:-/etc/just1knode}/links.json}" <<'PYEOF' 2>/dev/null || echo "0|0|0"
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as fp:
@@ -286,11 +291,11 @@ for arr_k in ("incoming_hubs",):
             if s and s != "-":
                 ru.add(s)
 ex = len(lk.get("exit_nodes") or [])
-print(f"{len(ru)}|{ex}")
+rev = len([rt for rt in (lk.get("reverse_targets") or []) if isinstance(rt, dict)])
+print(f"{len(ru)}|{ex}|{rev}")
 PYEOF
 )"
-        ru_cnt="${counts%%|*}"
-        exits_cnt="${counts#*|}"
+        IFS='|' read -r ru_cnt exits_cnt rev_cnt <<< "$counts"
         mod_cnt="$(count_enabled_modules)"
 
         echo -e "${BOLD}${BLUE}═════════════════════════════════════════════════════════════${NC}"
@@ -298,7 +303,7 @@ PYEOF
         echo -e "${BOLD}${BLUE}═════════════════════════════════════════════════════════════${NC}"
         echo -e "  Домен (SNI):   ${CYAN}${domain}${NC}   |   Порт: ${CYAN}${relay_port} (TLS без freedom)${NC}"
         echo -e "  Транспорт:     ${CYAN}${bridge_transport}${NC}   |   uTLS: ${CYAN}${bridge_fp}${NC}"
-        echo -e "  РУ ХАБы (UFW): ${CYAN}${ru_cnt}${NC}      |   Выходные НОДЫ: ${CYAN}${exits_cnt}${NC}\n"
+        echo -e "  РУ ХАБы (UFW): ${CYAN}${ru_cnt}${NC}   |   Reverse: ${CYAN}${rev_cnt:-0}${NC}   |   Выходные НОДЫ: ${CYAN}${exits_cnt}${NC}\n"
 
         echo -e "  ${BOLD}[1]${NC} Доступ от РУ ХАБов (Белый список UFW + данные подключения)"
         echo -e "  ${BOLD}[2]${NC} Связи с Выходными НОДАми (${exits_cnt} шт.)"
