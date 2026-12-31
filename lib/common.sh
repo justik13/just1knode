@@ -748,7 +748,7 @@ def add_ip(v):
     if s and s != "-" and s not in seen:
         seen.append(s)
 
-keys = ("allowed_ru_ips",) if mode == "eu_hub" else ("allowed_hub_ips", "allowed_ru_ips", "eu_hub_ips")
+keys = ("allowed_ru_ips",) if mode == "eu_hub" else ("allowed_hub_ips",)
 for k in keys:
     vals = lk.get(k)
     if isinstance(vals, list):
@@ -758,16 +758,9 @@ for k in keys:
             else:
                 add_ip(x)
 
-if mode == "eu_hub":
-    for arr_k in ("incoming_hubs",):
-        for item in (lk.get(arr_k) or []):
-            if isinstance(item, dict):
-                add_ip(item.get("ip"))
-else:
-    for arr_k in ("incoming_hubs", "incoming_eu_hubs"):
-        for item in (lk.get(arr_k) or []):
-            if isinstance(item, dict):
-                add_ip(item.get("ip"))
+for item in (lk.get("incoming_hubs") or []):
+    if isinstance(item, dict):
+        add_ip(item.get("ip"))
 
 for ip in seen:
     print(ip)
@@ -869,8 +862,8 @@ if mode == "eu_hub":
     lk_ips = extract_ips(lk, ("allowed_ru_ips",), ("incoming_hubs",))
     st_ips = extract_ips(st, ("allowed_ru_ips",))
 else:
-    lk_ips = extract_ips(lk, ("allowed_hub_ips", "allowed_ru_ips", "eu_hub_ips"), ("incoming_hubs", "incoming_eu_hubs"))
-    st_ips = extract_ips(st, ("allowed_hub_ips", "allowed_ru_ips"))
+    lk_ips = extract_ips(lk, ("allowed_hub_ips",), ("incoming_hubs",))
+    st_ips = extract_ips(st, ("allowed_hub_ips",))
 missing = sorted(st_ips - lk_ips)
 if missing:
     print(", ".join(missing))
@@ -908,106 +901,7 @@ if missing:
     fi
 
     # 6. Защита веб-периметра: удаление временных правил certbot для Just1kNode
-    if ! command -v certbot >/dev/null 2>&1 || [[ ! -f /run/just1knode_certbot_active ]]; then
-        _ufw_delete_rules_by_comment "just1knode certbot verification"
-    fi
-}
-
-sync_xhttp_upstreams_conf() {
-    local conf_d="${NGINX_CONF_DIR:-/etc/nginx}/conf.d"
-    local upstreams_file="${conf_d}/just1k-xhttp-upstreams.conf"
-    local cfg_file="${XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
-
-    mkdir -p "$conf_d" 2>/dev/null || true
-    create_backup "$upstreams_file" 2>/dev/null || true
-
-    if ! python3 -c "
-import json, os, tempfile, sys, re
-
-upstreams_file = sys.argv[1]
-cfg_file = sys.argv[2]
-
-xray_inbound_ports = {}
-if os.path.exists(cfg_file):
-    try:
-        with open(cfg_file, 'r', encoding='utf-8') as f:
-            cfg = json.load(f)
-            for ib in cfg.get('inbounds', []):
-                t = ib.get('tag')
-                p = ib.get('port')
-                if t and p:
-                    xray_inbound_ports[t] = int(p)
-    except Exception as e:
-        sys.stderr.write('Error parsing Xray config: ' + str(e) + '\\n')
-        sys.exit(1)
-
-lines = [
-    '# =============================================================================',
-    '# Persistent Keepalive Upstream Pools for Xray XHTTP (Zero TIME_WAIT)',
-    '# =============================================================================',
-]
-if 'just1k-wl-default' in xray_inbound_ports:
-    def_port = xray_inbound_ports['just1k-wl-default']
-    lines.extend([
-        'upstream xray_xhttp_default {',
-        f'    server 127.0.0.1:{def_port};',
-        '    keepalive 32;',
-        '    keepalive_requests 10000;',
-        '    keepalive_timeout 60s;',
-        '}',
-        '',
-    ])
-
-seen_codes = set()
-for t, p in xray_inbound_ports.items():
-    if t.startswith('just1k-wl-inbound-'):
-        c_tag = t[len('just1k-wl-inbound-'):].strip().lower()
-        if c_tag and re.fullmatch(r'^[a-z0-9_-]+$', c_tag) and c_tag not in seen_codes:
-            try:
-                port_num = int(p)
-                seen_codes.add(c_tag)
-                lines.append(f'upstream xray_xhttp_loc_{c_tag} {{')
-                lines.append(f'    server 127.0.0.1:{port_num};')
-                lines.append('    keepalive 32;')
-                lines.append('    keepalive_requests 10000;')
-                lines.append('    keepalive_timeout 60s;')
-                lines.append('}')
-                lines.append('')
-            except Exception:
-                continue
-    elif t.startswith('just1k-wl-') and t not in ('just1k-wl-default', 'just1k-wl-api-grpc'):
-        m_tag = t[len('just1k-wl-'):].strip().lower()
-        if m_tag and re.fullmatch(r'^[a-z0-9_-]+$', m_tag):
-            try:
-                port_num = int(p)
-                lines.append(f'upstream xray_xhttp_{m_tag} {{')
-                lines.append(f'    server 127.0.0.1:{port_num};')
-                lines.append('    keepalive 32;')
-                lines.append('    keepalive_requests 10000;')
-                lines.append('    keepalive_timeout 60s;')
-                lines.append('}')
-                lines.append('')
-            except Exception:
-                continue
-
-content = '\\n'.join(lines) + '\\n'
-d = os.path.dirname(os.path.abspath(upstreams_file))
-os.makedirs(d, exist_ok=True)
-t_fd, t_path = tempfile.mkstemp(dir=d, suffix='.tmp')
-with os.fdopen(t_fd, 'w', encoding='utf-8') as f:
-    f.write(content)
-    f.flush()
-    os.fsync(f.fileno())
-os.replace(t_path, upstreams_file)
-try:
-    os.chmod(upstreams_file, 0o644)
-except Exception:
-    pass
-" "$upstreams_file" "$cfg_file"; then
-        warn "Не удалось сгенерировать Nginx upstreams для XHTTP ($upstreams_file)"
-        return 1
-    fi
-    return 0
+    _ufw_delete_rules_by_comment "just1knode certbot verification"
 }
 
 detect_node_country_code() {
@@ -1199,8 +1093,8 @@ remove_antiabuse_protection() {
     if [[ -f /etc/ufw/after.init ]] && grep -Fq "# START JUST1KNODE ANTI-ABUSE HOOK" /etc/ufw/after.init 2>/dev/null; then
         sed -i '/# START JUST1KNODE ANTI-ABUSE HOOK/,/# END JUST1KNODE ANTI-ABUSE HOOK/d' /etc/ufw/after.init 2>/dev/null || true
     fi
-    if [[ -f /etc/systemd/system/just1knode-antiabuse.service ]]; then
-        rm -f /etc/systemd/system/just1knode-antiabuse.service 2>/dev/null || true
+    if [[ -f "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-antiabuse.service" ]]; then
+        rm -f "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-antiabuse.service" 2>/dev/null || true
         systemctl daemon-reload 2>/dev/null || true
     fi
 

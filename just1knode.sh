@@ -44,8 +44,8 @@ if [[ -z "$SCRIPT_DIR" || ! -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
             cp -a /app/scripts/xray_api/. "$INSTALL_DIR/scripts/xray_api/"
         fi
     else
-        JUST1KNODE_REPO_URL="${JUST1KNODE_REPO_URL:-${JUST1KBOT_REPO_URL:-https://github.com/justik13/just1knode}}"
-        JUST1KNODE_REF="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-${JUST1KBOT_REF:-${JUST1KBOT_BRANCH:-}}}}"
+        JUST1KNODE_REPO_URL="${JUST1KNODE_REPO_URL:-https://github.com/justik13/just1knode}"
+        JUST1KNODE_REF="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-}}"
         if [[ -z "$JUST1KNODE_REF" && -d "${INSTALL_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
             JUST1KNODE_REF="$(git -C "$INSTALL_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
             [[ "$JUST1KNODE_REF" == "HEAD" ]] && JUST1KNODE_REF=""
@@ -186,8 +186,8 @@ print_node_version_box_line() {
 # при совпадении SHA или ошибках (нет сети/timeout) молча пропускается (fail-safe).
 check_node_update_on_entry() {
     local repo_url ref
-    repo_url="${JUST1KNODE_REPO_URL:-${JUST1KBOT_REPO_URL:-https://github.com/justik13/just1knode}}"
-    ref="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-${JUST1KBOT_REF:-${JUST1KBOT_BRANCH:-}}}}"
+    repo_url="${JUST1KNODE_REPO_URL:-https://github.com/justik13/just1knode}"
+    ref="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-}}"
     if [[ -z "$ref" && -d "${SCRIPT_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
         ref="$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
         [[ "$ref" == "HEAD" ]] && ref=""
@@ -773,9 +773,7 @@ run_doctor() {
                 fi
 
                 # Проверка соответствия домена SAN / CN (F21)
-                local cert_text
-                cert_text="$(openssl x509 -noout -text -in "$cert_file" 2>/dev/null || true)"
-                if echo "$cert_text" | grep -qE "DNS:${d_item}\b|DNS:\*\.${d_item#*.}\b|CN\s*=\s*${d_item}\b"; then
+                if openssl x509 -noout -checkhost "$d_item" -in "$cert_file" 2>/dev/null; then
                     echo -e "  ${GREEN}✔${NC} Домен $d_item подтвержден в сертификате (SAN/CN)"
                 else
                     echo -e "  ${RED}✗${NC} Домен $d_item не найден в SAN/CN сертификата!"
@@ -821,11 +819,18 @@ run_doctor() {
                 warnings=$((warnings + 1))
             fi
             if [[ "$role" == "eu_hub" || "$role" == "exit_node" ]]; then
-                if echo "$ufw_out" | grep -E "443(/tcp)?\s+ALLOW(\s+IN)?\s+(Anywhere|0\.0\.0\.0/0|::/0)" -q; then
-                    echo -e "  ${RED}✗${NC} УЯЗВИМОСТЬ: Порт 443 (${role}) открыт для всего мира (0.0.0.0/0)!"
+                local check_bridge_port="443"
+                if [[ "$role" == "eu_hub" ]]; then
+                    check_bridge_port="$(get_state_val "relay_port" "443")"
+                    if ! [[ "$check_bridge_port" =~ ^[0-9]+$ ]] || (( check_bridge_port < 1 || check_bridge_port > 65535 )); then
+                        check_bridge_port="443"
+                    fi
+                fi
+                if echo "$ufw_out" | grep -E "(^|[[:space:]])${check_bridge_port}(/tcp)?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+(Anywhere|0\.0\.0\.0/0|::/0)" -q; then
+                    echo -e "  ${RED}✗${NC} УЯЗВИМОСТЬ: Порт ${check_bridge_port} (${role}) открыт для всего мира (0.0.0.0/0)!"
                     failed=$((failed + 1))
                 else
-                    echo -e "  ${GREEN}✔${NC} Порт 443 (${role}) закрыт от внешнего мира (Zero-Trust whitelist)"
+                    echo -e "  ${GREEN}✔${NC} Порт ${check_bridge_port} (${role}) закрыт от внешнего мира (Zero-Trust whitelist)"
                 fi
             elif [[ "$role" == "ru_hub" ]] && (is_module_enabled "vless_tls" 2>/dev/null || is_module_enabled "vless_xhttp" 2>/dev/null); then
                 if echo "$ufw_out" | grep -E "443(/tcp)?\s+ALLOW(\s+IN)?\s+(Anywhere|0\.0\.0\.0/0|::/0)" -q; then
@@ -854,22 +859,21 @@ run_doctor() {
                 [[ -z "$rule_line" ]] && continue
                 # Очищаем (v6) и профили в скобках вида '(Nginx Full)'
                 local clean_line
-                clean_line=$(echo "$rule_line" | sed -E 's/\(v6\)//g' | sed -E 's/\([^\)]+\)//g')
-                clean_line="$(echo "$clean_line" | xargs)"
+                clean_line=$(printf '%s\n' "$rule_line" | sed -E -e 's/\(v6\)//g' -e 's/\([^\)]+\)//g' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//')
                 [[ -z "$clean_line" ]] && continue
 
                 local raw_target action direction from_part
-                raw_target=$(echo "$clean_line" | awk '{print $1}')
-                action=$(echo "$clean_line" | awk '{print $2}')
+                raw_target=$(printf '%s\n' "$clean_line" | awk '{print $1}')
+                action=$(printf '%s\n' "$clean_line" | awk '{print $2}')
 
                 local token3
-                token3=$(echo "$clean_line" | awk '{print $3}')
+                token3=$(printf '%s\n' "$clean_line" | awk '{print $3}')
                 if [[ "$token3" == "IN" || "$token3" == "OUT" || "$token3" == "FWD" ]]; then
                     direction="$token3"
-                    from_part=$(echo "$clean_line" | awk '{$1=""; $2=""; $3=""; print $0}' | xargs)
+                    from_part=$(printf '%s\n' "$clean_line" | awk '{$1=""; $2=""; $3=""; sub(/^[[:space:]]+/, ""); print}')
                 else
                     direction="IN"
-                    from_part=$(echo "$clean_line" | awk '{$1=""; $2=""; print $0}' | xargs)
+                    from_part=$(printf '%s\n' "$clean_line" | awk '{$1=""; $2=""; sub(/^[[:space:]]+/, ""); print}')
                 fi
 
                 [[ "$action" != "ALLOW" ]] && continue
@@ -911,12 +915,12 @@ run_doctor() {
 
                     local matching_line=""
                     if [[ "$proto" == "tcp" ]]; then
-                        matching_line=$(echo "$ss_tcp_listen" | grep -E "[:\s]${r_port}[[:space:]]" | head -n 1 || true)
+                        matching_line=$(echo "$ss_tcp_listen" | grep -E "[:[:space:]]${r_port}[[:space:]]" | head -n 1 || true)
                     elif [[ "$proto" == "udp" ]]; then
-                        matching_line=$(echo "$ss_udp_listen" | grep -E "[:\s]${r_port}[[:space:]]" | head -n 1 || true)
+                        matching_line=$(echo "$ss_udp_listen" | grep -E "[:[:space:]]${r_port}[[:space:]]" | head -n 1 || true)
                     else
-                        matching_line=$(echo "$ss_tcp_listen" | grep -E "[:\s]${r_port}[[:space:]]" | head -n 1 || true)
-                        [[ -z "$matching_line" ]] && matching_line=$(echo "$ss_udp_listen" | grep -E "[:\s]${r_port}[[:space:]]" | head -n 1 || true)
+                        matching_line=$(echo "$ss_tcp_listen" | grep -E "[:[:space:]]${r_port}[[:space:]]" | head -n 1 || true)
+                        [[ -z "$matching_line" ]] && matching_line=$(echo "$ss_udp_listen" | grep -E "[:[:space:]]${r_port}[[:space:]]" | head -n 1 || true)
                     fi
 
                     if [[ -z "$matching_line" ]]; then
@@ -1187,7 +1191,6 @@ for k, sp in cdn_specs.items():
         tag_to_cdn[str(sp["tag"])] = str(k)
 
 paths_by_cdn = {}
-untyped_loc_paths = []
 
 
 def _add_path(bucket, val):
@@ -1199,19 +1202,13 @@ for ib in (xcfg.get("inbounds") or []):
     if not isinstance(ib, dict):
         continue
     tag = str(ib.get("tag") or "")
+    if tag not in tag_to_cdn:
+        continue
     ss = ib.get("streamSettings") if isinstance(ib.get("streamSettings"), dict) else {}
     if ss.get("network") != "xhttp":
         continue
     p = str((ss.get("xhttpSettings") or {}).get("path") or "").strip()
-    if not p:
-        continue
-    if tag.startswith("just1k-wl-inbound-"):
-        if "__" in tag:
-            cdn_id = tag.rsplit("__", 1)[1]
-            _add_path(paths_by_cdn.setdefault(cdn_id, []), p)
-        else:
-            _add_path(untyped_loc_paths, p)
-    elif tag in tag_to_cdn:
+    if p:
         _add_path(paths_by_cdn.setdefault(tag_to_cdn[tag], []), p)
 
 secret_base = str(st.get("secret_base_path") or "").strip().rstrip("/")
@@ -1221,9 +1218,6 @@ enabled_cdns = [
     for k, m in mods.items()
     if str(k).startswith("cdn_") and isinstance(m, dict) and m.get("enabled")
 ]
-for p in untyped_loc_paths:
-    target_k = enabled_cdns[0][0] if enabled_cdns else "cdn_yandex"
-    _add_path(paths_by_cdn.setdefault(target_k, []), p)
 
 emitted = []
 seen_pairs = set()
@@ -1563,7 +1557,7 @@ uninstall_node() {
     echo -e "  5. ${BOLD}Исполняемые файлы и базы:${NC} ${XRAY_BIN:-/usr/local/bin/xray}, ${XRAY_SHARE_DIR:-/usr/local/share/xray} (geoip/geosite)"
     echo -e "  6. ${BOLD}Конфигурации Xray:${NC} ${XRAY_CONFIG_DIR:-/usr/local/etc/xray}"
     echo -e "  7. ${BOLD}Агент Xray-API:${NC} ${XRAY_API_DIR:-/opt/xray-api}, ${XRAY_API_ETC:-/etc/xray-api}, ${XRAY_API_LIB:-/var/lib/xray-api}"
-    echo -e "  8. ${BOLD}Веб-сервер Nginx:${NC} виртуальный хост just1k-origin.conf, conf.d/xhttp-map.conf, just1k-stream443.conf"
+    echo -e "  8. ${BOLD}Веб-сервер Nginx:${NC} виртуальные хосты just1k-ru-hub.conf, just1k-vless-api.conf, just1k-fallback80.conf, conf.d/just1k-xhttp-upstreams.conf"
     echo -e "     (атомарное восстановление default сайта, если создавалась резервная копия default.user.bak)"
     echo -e "  9. ${BOLD}Let's Encrypt renewal hook:${NC} deploy-скрипт перезапуска служб"
     echo -e "  10. ${BOLD}Конфигурация ядра:${NC} ${JUST1KNODE_SYSCTL_IPV6_CONF:-/etc/sysctl.d/99-disable-ipv6.conf} (восстановление IPv6 в runtime)"
@@ -1660,7 +1654,7 @@ uninstall_node() {
           "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-geodata.service" \
           "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/nginx.service.d/limits.conf" 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
-    systemctl reset-failed just1knode-apply.path just1knode-apply.service just1knode-geodata.timer just1knode-geodata.service xray xray-api just1knode-traffic.service just1knode-traffic.timer just1knode-traffic-limit.service just1knode-traffic-limit.timer 2>/dev/null || true
+    systemctl reset-failed just1knode-apply.path just1knode-apply.service just1knode-geodata.timer just1knode-geodata.service xray xray-api 2>/dev/null || true
 
     info "2/11. Завершение активных процессов ядра и API..."
     local xray_proc_name
@@ -1769,6 +1763,11 @@ uninstall_node() {
     if [[ -f "$modules_load_conf" ]]; then
         rm -f "$modules_load_conf" 2>/dev/null || true
     fi
+    local journald_conf="${JUST1KNODE_JOURNALD_CONF:-/etc/systemd/journald.conf.d/99-just1knode.conf}"
+    if [[ -f "$journald_conf" ]]; then
+        rm -f "$journald_conf" 2>/dev/null || true
+        systemctl restart systemd-journald 2>/dev/null || true
+    fi
     local ufw_conf="${JUST1KNODE_UFW_SYSCTL_CONF:-/etc/ufw/sysctl.conf}"
     if [[ -f "$ufw_conf" ]]; then
         sed -i -E '/^[#[:space:]]*net\/ipv4\/icmp_echo_ignore_all[[:space:]]*=/d' "$ufw_conf" 2>/dev/null || true
@@ -1869,18 +1868,6 @@ uninstall_node() {
     fi
     if [[ -e "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-apply.service" ]]; then
         node_cleanup_errors+=("Служба systemd just1knode-apply.service все еще существует")
-    fi
-    if [[ -e "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-traffic-limit.service" ]]; then
-        node_cleanup_errors+=("Служба systemd just1knode-traffic-limit.service все еще существует")
-    fi
-    if [[ -e "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-traffic-limit.timer" ]]; then
-        node_cleanup_errors+=("Таймер systemd just1knode-traffic-limit.timer все еще существует")
-    fi
-    if [[ -e "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-traffic.service" ]]; then
-        node_cleanup_errors+=("Служба systemd just1knode-traffic.service все еще существует")
-    fi
-    if [[ -e "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-traffic.timer" ]]; then
-        node_cleanup_errors+=("Таймер systemd just1knode-traffic.timer все еще существует")
     fi
     if [[ -e "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-geodata.service" ]]; then
         node_cleanup_errors+=("Служба systemd just1knode-geodata.service все еще существует")

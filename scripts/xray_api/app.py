@@ -1,7 +1,5 @@
 import asyncio
 import copy
-from datetime import datetime, timezone
-import fcntl
 import functools
 import json
 import logging
@@ -9,11 +7,8 @@ import math
 import os
 import re
 import secrets
-import shutil
 import socket
 import ssl
-import subprocess
-import tempfile
 import threading
 import time
 import uuid as uuid_lib
@@ -28,11 +23,29 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, 
 from client_store import ClientStore, ClientStoreCorruptedError
 from epoch_manager import EpochManager
 from idempotency_store import DurableIdempotencyStore, _resolve_idempotency_db_path
+from node_state import (
+    atomic_write_json as _ns_atomic_write_json,
+    load_last_apply_dict as _ns_load_last_apply_dict,
+    load_ssl_cert_info as _ns_load_ssl_cert_info,
+    read_json_dict as _ns_read_json_dict,
+)
 from schemas import (
     ClientBatchSyncRequest,
     ClientSyncRequest,
     InventoryRequest,
     NodeLinksUpdateRequest,
+)
+from telemetry import (
+    get_boot_time_epoch as _get_boot_time_epoch,
+    get_disk_usage_info as _get_disk_usage_info,
+    get_host_net_bytes as _get_host_net_bytes,
+    get_system_load_info as _get_system_load_info,
+)
+from validators import (
+    normalize_bridge_fp as _parse_bridge_fp,
+    normalize_bridge_transport as _parse_bridge_transport,
+    normalize_bridge_xhttp_path as _parse_bridge_xhttp_path,
+    normalize_relay_port as _parse_relay_port,
 )
 from xray_grpc import XrayGrpcClient
 
@@ -86,20 +99,6 @@ def _apply_pending_path() -> Path:
 APPLY_RUNNING_STALE_SEC = 150
 
 
-def _get_boot_time_epoch() -> Optional[float]:
-    """Return Linux system boot time as Unix epoch from /proc/stat, or None."""
-    try:
-        with open("/proc/stat", "r", encoding="ascii", errors="replace") as f:
-            for line in f:
-                if line.startswith("btime "):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        return float(parts[1])
-    except Exception:
-        pass
-    return None
-
-
 def _apply_running_path() -> Path:
     return STATE_FILE_PATH.parent / ".apply_running"
 
@@ -140,172 +139,25 @@ def _module_errors_path() -> Path:
 
 
 def _atomic_write_json(path: Path, payload: Any, mode: int = 0o660) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = Path(f"{path}.lock")
-    lock_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    lock_fd = os.open(str(lock_path), lock_flags, 0o660)
-    with os.fdopen(lock_fd, "a", encoding="utf-8") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-        try:
-            fd, tmp_str = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-            tmp_path = Path(tmp_str)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                    json.dump(payload, fp, indent=2, ensure_ascii=False)
-                    fp.write("\n")
-                    fp.flush()
-                    os.fsync(fp.fileno())
-                with suppress(Exception):
-                    os.chmod(tmp_path, mode)
-                os.replace(tmp_path, path)
-            except Exception:
-                with suppress(Exception):
-                    tmp_path.unlink(missing_ok=True)
-                raise
-        finally:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+    _ns_atomic_write_json(path, payload, mode=mode)
 
 
 def _load_links_data() -> Dict[str, Any]:
-    lp = _links_file_path()
-    if lp.exists():
-        try:
-            data = json.loads(lp.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except Exception as e:
-            logger.warning("Could not read links.json at %s: %s", lp, e)
-    return {}
+    return _ns_read_json_dict(_links_file_path())
 
 
 def _load_module_errors() -> Dict[str, str]:
-    mp = _module_errors_path()
-    if mp.exists():
-        try:
-            data = json.loads(mp.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items()}
-        except Exception as e:
-            logger.debug("Could not read module_errors.json: %s", e)
-    return {}
+    return {str(k): str(v) for k, v in _ns_read_json_dict(_module_errors_path()).items()}
 
 
 def _load_last_apply() -> Optional[Dict[str, Any]]:
     """Read last_apply.json safely; return parsed status dict or None."""
-    lp = STATE_FILE_PATH.parent / "last_apply.json"
-    if not lp.exists():
-        return None
-    try:
-        data = json.loads(lp.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return None
-        res: Dict[str, Any] = {
-            "ok": bool(data.get("ok")),
-            "rc": int(data["rc"]) if data.get("rc") is not None else None,
-            "role": str(data.get("role") or ""),
-            "ts": int(data["ts"]) if data.get("ts") is not None else None,
-        }
-        err_val = data.get("error") or data.get("rollback_error")
-        if err_val:
-            res["error"] = str(err_val)[:500]
-        return res
-    except Exception as e:
-        logger.debug("Could not read last_apply.json at %s: %s", lp, e)
-    return None
-
-
-_SSL_CERT_CACHE_TTL = 300.0
-_SSL_CERT_NEG_CACHE_TTL = 15.0
-_ssl_cert_cache_lock = threading.Lock()
-_ssl_cert_cache: Dict[str, Any] = {
-    "key": None,
-    "checked_at": 0.0,
-    "expires_dt": None,
-}
-
-
-def _find_node_cert_path(domain: str) -> Optional[Path]:
-    env_cert = (os.getenv("SSL_CERT_PATH") or "").strip()
-    candidates: List[Path] = []
-    if env_cert:
-        candidates.append(Path(env_cert))
-    xray_tls_dir = Path(os.getenv("XRAY_TLS_DIR") or str(XRAY_CONFIG_PATH.parent / "tls"))
-    le_dir = Path(os.getenv("LETSENCRYPT_DIR", "/etc/letsencrypt"))
-    clean_dom = (domain or "").strip()
-    if clean_dom and clean_dom != "-":
-        candidates.append(xray_tls_dir / f"{clean_dom}_fullchain.pem")
-        candidates.append(le_dir / "live" / clean_dom / "fullchain.pem")
-    candidates.append(xray_tls_dir / "fullchain.pem")
-    for cand in candidates:
-        try:
-            if cand.is_file() and os.access(cand, os.R_OK):
-                return cand
-        except OSError:
-            continue
-    return None
-
-
-def _parse_cert_not_after(cert_path: Path) -> Optional[datetime]:
-    not_after_raw: Optional[str] = None
-    try:
-        proc = subprocess.run(
-            ["openssl", "x509", "-enddate", "-noout", "-in", str(cert_path)],
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-            check=False,
-        )
-        if proc.returncode == 0 and "=" in proc.stdout:
-            not_after_raw = proc.stdout.split("=", 1)[1].strip()
-    except Exception:
-        not_after_raw = None
-    if not not_after_raw:
-        return None
-    for fmt in ("%b %d %H:%M:%S %Y %Z", "%b  %d %H:%M:%S %Y %Z"):
-        try:
-            return datetime.strptime(not_after_raw, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
+    return _ns_load_last_apply_dict(STATE_FILE_PATH.parent)
 
 
 def _load_ssl_cert_info(domain: str) -> Optional[Dict[str, Any]]:
     """Return cached {expires_at, days_left} for the node TLS cert, or None."""
-    cert_path = _find_node_cert_path(domain)
-    if cert_path is None:
-        return None
-    try:
-        mtime_ns = cert_path.stat().st_mtime_ns
-    except OSError:
-        return None
-
-    cache_key = (str(cert_path), mtime_ns)
-    now_mono = time.monotonic()
-    exp_dt: Optional[datetime] = None
-    with _ssl_cert_cache_lock:
-        ttl = (
-            _SSL_CERT_CACHE_TTL
-            if _ssl_cert_cache["expires_dt"] is not None
-            else _SSL_CERT_NEG_CACHE_TTL
-        )
-        if (
-            _ssl_cert_cache["key"] == cache_key
-            and (now_mono - float(_ssl_cert_cache["checked_at"])) < ttl
-        ):
-            exp_dt = _ssl_cert_cache["expires_dt"]
-        else:
-            exp_dt = _parse_cert_not_after(cert_path)
-            _ssl_cert_cache["key"] = cache_key
-            _ssl_cert_cache["checked_at"] = now_mono
-            _ssl_cert_cache["expires_dt"] = exp_dt
-
-    if exp_dt is None:
-        return None
-    days_left = int((exp_dt - datetime.now(timezone.utc)).total_seconds() // 86400)
-    return {
-        "expires_at": exp_dt.isoformat(),
-        "days_left": days_left,
-    }
+    return _ns_load_ssl_cert_info(domain, XRAY_CONFIG_PATH)
 
 
 def _write_apply_pending(reason: str) -> bool:
@@ -427,20 +279,15 @@ def _mask_uuid(val: str) -> str:
 
 
 def _extract_secret_base_from_xhttp_path(tag: str, raw_path: Any) -> str:
-    """Extract multi-segment secret base path from an XHTTP inbound path without truncating to 1 segment."""
+    """Extract multi-segment secret base path from an XHTTP inbound path."""
     if not isinstance(raw_path, str) or not raw_path.startswith("/"):
         return ""
     parts = [p for p in raw_path.strip("/").split("/") if p]
     if not parts:
         return ""
     known_subpaths = {"default", "turboflare", "tf"}
-    if tag.startswith("just1k-wl-inbound-"):
-        raw_suffix = tag[len("just1k-wl-inbound-"):]
-        loc_code = raw_suffix.rsplit("__", 1)[0] if "__" in raw_suffix else raw_suffix
-        if loc_code and len(parts) >= 2 and parts[-1] == loc_code:
-            parts = parts[:-1]
-        if len(parts) >= 2 and parts[-1] in known_subpaths:
-            parts = parts[:-1]
+    if tag.startswith("just1k-wl-inbound-preset_") and len(parts) >= 3 and parts[-2] in known_subpaths:
+        parts = parts[:-2]
     elif len(parts) >= 2 and parts[-1] in known_subpaths:
         parts = parts[:-1]
     return f"/{'/'.join(parts)}"
@@ -648,17 +495,10 @@ def get_all_managed_inbounds() -> List[str]:
 
 
 def _get_xhttp_location_routes() -> List[Dict[str, Any]]:
-    """Return concrete active XHTTP inbound paths/ports for multi-CDN and multi-hub bot discovery."""
+    """Return active Auto-BI XHTTP inbound paths/ports (/default, /turboflare, /preset_<slot>)."""
     routes: List[Dict[str, Any]] = []
     if not XRAY_CONFIG_PATH.exists():
         return routes
-
-    node_meta = get_node_state_metadata()
-    modules = node_meta.get("modules") if isinstance(node_meta.get("modules"), dict) else {}
-    enabled_cdns = [
-        k for k, v in modules.items()
-        if str(k).startswith("cdn_") and isinstance(v, dict) and v.get("enabled") is True
-    ]
 
     try:
         with open(XRAY_CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -687,7 +527,7 @@ def _get_xhttp_location_routes() -> List[Dict[str, Any]]:
                 loc_code, cdn_hint = raw_suffix.rsplit("__", 1)
             else:
                 loc_code = raw_suffix
-                cdn_hint = enabled_cdns[0] if enabled_cdns else None
+                cdn_hint = "cdn_yandex"
         elif tag == "just1k-wl-default":
             cdn_hint = "cdn_yandex"
         elif tag == "just1k-wl-turboflare":
@@ -1805,7 +1645,11 @@ async def track_bot_activity_middleware(request: Request, call_next):
                     xri = (request.headers.get("X-Real-IP") or "").strip()
                     client_ip = xri or xff
                 if client_ip and client_ip not in ("127.0.0.1", "::1"):
-                    _record_bot_activity(client_ip)
+                    if (
+                        (time.time() - _last_bot_status_ts) >= BOT_STATUS_WRITE_INTERVAL
+                        or client_ip != _last_bot_status_ip
+                    ):
+                        await asyncio.to_thread(_record_bot_activity, client_ip)
             except Exception:
                 pass
     return await call_next(request)
@@ -1967,206 +1811,6 @@ async def healthcheck(response: Response) -> Dict[str, Any]:
         "grpc_ok": bool(grpc_ok),
         "epoch_synced": epoch_synced,
     }
-
-
-_cpu_stat_lock = threading.Lock()
-_last_cpu_sample: Optional[tuple[int, int, int]] = None
-_last_cpu_percent: Optional[float] = None
-_last_cpu_steal_percent: Optional[float] = None
-
-
-def _read_proc_cpu_times() -> Optional[tuple[int, int, int]]:
-    """Read aggregate (idle_ticks, total_ticks, steal_ticks) from Linux /proc/stat."""
-    try:
-        with open("/proc/stat", "r", encoding="ascii", errors="replace") as f:
-            first_line = f.readline()
-    except OSError:
-        return None
-    if not first_line.startswith("cpu "):
-        return None
-    parts = first_line.split()
-    if len(parts) < 5:
-        return None
-    try:
-        # Exclude guest/guest_nice (indices 9+) because Linux already folds them into user/nice.
-        vals = [int(x) for x in parts[1:9]]
-    except ValueError:
-        return None
-    idle_ticks = vals[3] + (vals[4] if len(vals) > 4 else 0)
-    steal_ticks = vals[7] if len(vals) > 7 else 0
-    total_ticks = sum(vals)
-    return idle_ticks, total_ticks, steal_ticks
-
-
-def _measure_real_cpu_percent() -> Optional[tuple[float, float]]:
-    """Compute host (cpu_percent, cpu_steal_pct) from consecutive /proc/stat samples."""
-    global _last_cpu_sample, _last_cpu_percent, _last_cpu_steal_percent
-
-    sample = _read_proc_cpu_times()
-    if sample is None:
-        return None
-
-    with _cpu_stat_lock:
-        prev = _last_cpu_sample
-        prev_pct = _last_cpu_percent
-        prev_steal = _last_cpu_steal_percent
-        if prev is not None:
-            idle_delta = sample[0] - prev[0]
-            total_delta = sample[1] - prev[1]
-            steal_delta = max(0, sample[2] - prev[2])
-            if total_delta <= 0:
-                if total_delta < 0:
-                    _last_cpu_sample = sample
-                if prev_pct is not None:
-                    return prev_pct, (prev_steal if prev_steal is not None else 0.0)
-                return None
-            pct = round(max(0.0, min(100.0, (1.0 - (idle_delta / total_delta)) * 100.0)), 1)
-            steal_pct = round(max(0.0, min(100.0, (steal_delta / total_delta) * 100.0)), 1)
-            _last_cpu_sample = sample
-            _last_cpu_percent = pct
-            _last_cpu_steal_percent = steal_pct
-            return pct, steal_pct
-
-    # First check since process startup: take a short 50ms delta outside the lock.
-    time.sleep(0.05)
-    sample2 = _read_proc_cpu_times()
-    if sample2 is None:
-        return None
-
-    with _cpu_stat_lock:
-        base = _last_cpu_sample if _last_cpu_sample is not None else sample
-        idle_delta = sample2[0] - base[0]
-        total_delta = sample2[1] - base[1]
-        steal_delta = max(0, sample2[2] - base[2])
-        _last_cpu_sample = sample2
-        if total_delta <= 0:
-            if _last_cpu_percent is None:
-                _last_cpu_percent = 0.0
-            if _last_cpu_steal_percent is None:
-                _last_cpu_steal_percent = 0.0
-            return _last_cpu_percent, _last_cpu_steal_percent
-        pct = round(max(0.0, min(100.0, (1.0 - (idle_delta / total_delta)) * 100.0)), 1)
-        steal_pct = round(max(0.0, min(100.0, (steal_delta / total_delta) * 100.0)), 1)
-        _last_cpu_percent = pct
-        _last_cpu_steal_percent = steal_pct
-        return pct, steal_pct
-
-
-def _get_system_load_info(disk_usage_info: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    """Lightweight host load telemetry (CPU, RAM, Disk) with zero external dependencies."""
-    load_1m = 0.0
-    cpu_cores = os.cpu_count() or 1
-    try:
-        if hasattr(os, "getloadavg"):
-            load_1m = round(float(os.getloadavg()[0]), 2)
-        elif os.path.exists("/proc/loadavg"):
-            with open("/proc/loadavg", "r", encoding="ascii", errors="replace") as f:
-                load_1m = round(float(f.read().split()[0]), 2)
-    except Exception:
-        load_1m = 0.0
-
-    real_cpu = _measure_real_cpu_percent()
-    cpu_steal_pct = 0.0
-    if real_cpu is not None:
-        cpu_percent, cpu_steal_pct = real_cpu
-    else:
-        cpu_percent = round(min(100.0, max(0.0, (load_1m / cpu_cores) * 100.0)), 1)
-
-    ram_used_percent = 0.0
-    try:
-        proc_mem = "/proc/meminfo"
-        if os.path.exists(proc_mem):
-            mem: Dict[str, int] = {}
-            with open(proc_mem, "r", encoding="ascii", errors="replace") as f:
-                for line in f:
-                    if ":" in line:
-                        k, v = line.split(":", 1)
-                        parts = v.strip().split()
-                        if parts:
-                            mem[k.strip()] = int(parts[0])
-            total_kb = mem.get("MemTotal", 0)
-            avail_kb = mem.get("MemAvailable", 0)
-            if total_kb > 0:
-                ram_used_percent = round(max(0.0, min(100.0, ((total_kb - avail_kb) / total_kb) * 100.0)), 1)
-    except Exception:
-        ram_used_percent = 0.0
-
-    disk_pct = 0.0
-    if isinstance(disk_usage_info, dict):
-        try:
-            disk_pct = float(disk_usage_info.get("used_percent") or 0.0)
-        except (ValueError, TypeError):
-            disk_pct = 0.0
-    else:
-        try:
-            total, used, _ = shutil.disk_usage("/")
-            disk_pct = round((used / total) * 100, 1) if total > 0 else 0.0
-        except Exception:
-            disk_pct = 0.0
-
-    inodes_pct = 0.0
-    if hasattr(os, "statvfs"):
-        try:
-            stv = os.statvfs("/")
-            if stv.f_files > 0:
-                inodes_pct = round(((stv.f_files - stv.f_ffree) / stv.f_files) * 100.0, 1)
-        except Exception:
-            inodes_pct = 0.0
-
-    return {
-        "cpu_percent": cpu_percent,
-        "cpu_steal_pct": cpu_steal_pct,
-        "ram_percent": ram_used_percent,
-        "disk_percent": disk_pct,
-        "disk_inodes_pct": inodes_pct,
-        "load_1m": load_1m,
-        "cpu_cores": cpu_cores,
-    }
-
-
-def _parse_relay_port(raw_val: Any) -> int:
-    """Parse and validate EU hub relay_port (1..65535), falling back to 443."""
-    if raw_val is None or isinstance(raw_val, bool):
-        return 443
-    try:
-        port = int(str(raw_val).strip())
-    except (ValueError, TypeError):
-        return 443
-    return port if 1 <= port <= 65535 else 443
-
-
-def _parse_bridge_transport(raw_val: Any) -> str:
-    """Parse and validate EU hub bridge_transport ('vision' or 'xhttp')."""
-    s = str(raw_val or "").strip().lower()
-    return s if s in ("vision", "xhttp") else "vision"
-
-
-def _parse_bridge_fp(raw_val: Any) -> str:
-    """Parse and validate EU hub bridge_fp ('hellochrome_155', 'chrome', or 'firefox')."""
-    s = str(raw_val or "").strip().lower()
-    return s if s in ("hellochrome_155", "chrome", "firefox") else "hellochrome_155"
-
-
-def _parse_bridge_xhttp_path(raw_val: Any) -> str:
-    """Parse and validate EU hub bridge_xhttp_path, returning '' when invalid."""
-    if not isinstance(raw_val, str):
-        return ""
-    clean = raw_val.strip().rstrip("/")
-    if (
-        len(clean) < 3
-        or len(clean) > 128
-        or not clean.startswith("/")
-        or ".." in clean
-        or "//" in clean
-        or any(ch.isspace() for ch in clean)
-        or clean in ("/.", "/sub", "/std", "/none")
-        or "/./" in clean
-        or clean.endswith("/.")
-        or clean.startswith(("/sub/", "/std/"))
-        or not re.fullmatch(r"^/[A-Za-z0-9._/~-]+$", clean)
-    ):
-        return ""
-    return clean
 
 
 def _build_node_status_payload(
@@ -2340,18 +1984,7 @@ def _build_v1_health_payload_sync(
     boot_id: Optional[str],
     starttime: Optional[int],
 ) -> Dict[str, Any]:
-    disk_usage_info: Dict[str, Any] = {}
-    try:
-        total, used, free = shutil.disk_usage("/")
-        disk_usage_info = {
-            "total_bytes": total,
-            "used_bytes": used,
-            "free_bytes": free,
-            "used_percent": round((used / total) * 100, 1) if total > 0 else 0.0,
-        }
-    except Exception as e:
-        logger.debug("Failed to read disk usage: %s", e)
-
+    disk_usage_info = _get_disk_usage_info("/")
     system_load_info = _get_system_load_info(disk_usage_info)
 
     return _build_node_status_payload(
@@ -2475,6 +2108,9 @@ def _collect_bridge_sigs_by_ip(links: Dict[str, Any]) -> Dict[str, frozenset[tup
     return {ip: frozenset(sigs) for ip, sigs in grouped.items()}
 
 
+_links_update_lock = threading.Lock()
+
+
 @app.put("/v1/node/links")
 def update_node_links(
     req: NodeLinksUpdateRequest,
@@ -2485,72 +2121,73 @@ def update_node_links(
     role = str(node_meta.get("role") or "")
     payload = req.model_dump(exclude_none=True)
 
-    lp = _links_file_path()
-    existing_raw: Any = None
-    existing_parse_ok = False
-    existing_matches = False
-    if lp.exists():
-        try:
-            existing_raw = json.loads(lp.read_text(encoding="utf-8"))
-            if isinstance(existing_raw, dict):
-                existing_parse_ok = True
-                if existing_raw == payload:
-                    existing_matches = True
-        except Exception:
-            existing_matches = False
-
-    if existing_matches:
-        if _is_apply_in_progress():
-            return {
-                "status": "ok",
-                "role": role,
-                "apply_queued": True,
-                "unchanged": True,
-                "links": payload,
-            }
-        last_apply_ok = False
-        last_apply_path = STATE_FILE_PATH.parent / "last_apply.json"
-        if last_apply_path.exists():
+    with _links_update_lock:
+        lp = _links_file_path()
+        existing_raw: Any = None
+        existing_parse_ok = False
+        existing_matches = False
+        if lp.exists():
             try:
-                last_apply_data = json.loads(last_apply_path.read_text(encoding="utf-8"))
-                last_apply_ok = isinstance(last_apply_data, dict) and last_apply_data.get("ok") is True
+                existing_raw = json.loads(lp.read_text(encoding="utf-8"))
+                if isinstance(existing_raw, dict):
+                    existing_parse_ok = True
+                    if existing_raw == payload:
+                        existing_matches = True
             except Exception:
-                last_apply_ok = False
-        if last_apply_ok:
-            return {
-                "status": "ok",
-                "role": role,
-                "apply_queued": False,
-                "unchanged": True,
-                "links": payload,
-            }
-    try:
-        _atomic_write_json(lp, payload, mode=0o660)
-    except Exception as exc:
-        logger.error("Failed to write links.json at %s: %s", lp, exc)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to save links: {exc}",
-        ) from exc
+                existing_matches = False
 
-    queued = _write_apply_pending("links_updated")
-    if role == "ru_hub" and not existing_matches:
-        if existing_parse_ok and isinstance(existing_raw, dict):
-            old_sigs = _collect_bridge_sigs_by_ip(existing_raw)
-            new_sigs = _collect_bridge_sigs_by_ip(payload)
-            stale_ips = {
-                ip
-                for ip in (set(old_sigs) | set(new_sigs))
-                if old_sigs.get(ip) != new_sigs.get(ip)
-            }
-            with _bridge_health_lock:
-                for stale_ip in stale_ips:
-                    _bridge_health_state.pop(stale_ip, None)
-                    _bridge_probe_backoff_state.pop(stale_ip, None)
-        else:
-            with _bridge_health_lock:
-                _bridge_health_state.clear()
-                _bridge_probe_backoff_state.clear()
+        if existing_matches:
+            if _is_apply_in_progress():
+                return {
+                    "status": "ok",
+                    "role": role,
+                    "apply_queued": True,
+                    "unchanged": True,
+                    "links": payload,
+                }
+            last_apply_ok = False
+            last_apply_path = STATE_FILE_PATH.parent / "last_apply.json"
+            if last_apply_path.exists():
+                try:
+                    last_apply_data = json.loads(last_apply_path.read_text(encoding="utf-8"))
+                    last_apply_ok = isinstance(last_apply_data, dict) and last_apply_data.get("ok") is True
+                except Exception:
+                    last_apply_ok = False
+            if last_apply_ok:
+                return {
+                    "status": "ok",
+                    "role": role,
+                    "apply_queued": False,
+                    "unchanged": True,
+                    "links": payload,
+                }
+        try:
+            _atomic_write_json(lp, payload, mode=0o660)
+        except Exception as exc:
+            logger.error("Failed to write links.json at %s: %s", lp, exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to save links: {exc}",
+            ) from exc
+
+        queued = _write_apply_pending("links_updated")
+        if role == "ru_hub" and not existing_matches:
+            if existing_parse_ok and isinstance(existing_raw, dict):
+                old_sigs = _collect_bridge_sigs_by_ip(existing_raw)
+                new_sigs = _collect_bridge_sigs_by_ip(payload)
+                stale_ips = {
+                    ip
+                    for ip in (set(old_sigs) | set(new_sigs))
+                    if old_sigs.get(ip) != new_sigs.get(ip)
+                }
+                with _bridge_health_lock:
+                    for stale_ip in stale_ips:
+                        _bridge_health_state.pop(stale_ip, None)
+                        _bridge_probe_backoff_state.pop(stale_ip, None)
+            else:
+                with _bridge_health_lock:
+                    _bridge_health_state.clear()
+                    _bridge_probe_backoff_state.clear()
     return {
         "status": "ok",
         "role": role,
@@ -2559,28 +2196,12 @@ def update_node_links(
     }
 
 
-def _get_host_net_bytes() -> tuple[int, int]:
-    """Reads cumulative host interface traffic (tx, rx) excluding loopback and virtual interfaces."""
-    tx_raw = 0
-    rx_raw = 0
-    proc_net = "/proc/net/dev"
-    if os.path.exists(proc_net):
-        try:
-            with open(proc_net, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if ":" not in line:
-                        continue
-                    name, stats = line.split(":", 1)
-                    name = name.strip()
-                    if name == "lo" or name.startswith(("docker", "veth", "br-", "tun", "tap")):
-                        continue
-                    cols = stats.split()
-                    if len(cols) >= 9:
-                        rx_raw += int(cols[0])
-                        tx_raw += int(cols[8])
-        except Exception:
-            pass
-    return tx_raw, rx_raw
+def _read_epoch_and_net_sync() -> tuple[Any, Any, Any, Any, int, int]:
+    tx_bytes, rx_bytes = _get_host_net_bytes()
+    pid, starttime, boot_id, epoch = (
+        epoch_manager.get_process_and_epoch() if epoch_manager else (None, None, None, None)
+    )
+    return pid, starttime, boot_id, epoch, tx_bytes, rx_bytes
 
 
 @app.get("/v1/traffic/snapshot")
@@ -2590,13 +2211,10 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
     On transit roles (eu_hub, exit_node), skips user gRPC stats and returns host network counters.
     Fail-closed: requires genuine running process, valid starttime, boot_id, and matching epoch.
     """
-    node_meta = get_node_state_metadata()
+    node_meta = await asyncio.to_thread(get_node_state_metadata)
     node_role = str(node_meta.get("role") or "").strip().lower()
     if node_role in ("eu_hub", "exit_node"):
-        tx_bytes, rx_bytes = _get_host_net_bytes()
-        pid, starttime, boot_id, epoch = (
-            epoch_manager.get_process_and_epoch() if epoch_manager else (None, None, None, None)
-        )
+        _pid, starttime, boot_id, epoch, tx_bytes, rx_bytes = await asyncio.to_thread(_read_epoch_and_net_sync)
         return {
             "node_epoch": epoch or "",
             "boot_id": boot_id or "",
@@ -2607,7 +2225,7 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
             "host_rx_bytes": rx_bytes,
         }
 
-    if not grpc_client.is_healthy():
+    if not await asyncio.to_thread(grpc_client.is_healthy):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Xray gRPC is not available",
@@ -2615,8 +2233,8 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
 
     max_attempts = 3
     for attempt in range(max_attempts):
-        pid1, starttime1, boot_id1, epoch1 = (
-            epoch_manager.get_process_and_epoch() if epoch_manager else (None, None, None, None)
+        pid1, starttime1, boot_id1, epoch1 = await asyncio.to_thread(
+            lambda: epoch_manager.get_process_and_epoch() if epoch_manager else (None, None, None, None)
         )
         if pid1 is None or starttime1 is None or boot_id1 is None or epoch1 is None:
             raise HTTPException(
@@ -2633,8 +2251,8 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
                 detail=f"Xray gRPC stats failure: {str(e)}",
             ) from e
 
-        pid2, starttime2, boot_id2, epoch2 = (
-            epoch_manager.get_process_and_epoch() if epoch_manager else (None, None, None, None)
+        pid2, starttime2, boot_id2, epoch2 = await asyncio.to_thread(
+            lambda: epoch_manager.get_process_and_epoch() if epoch_manager else (None, None, None, None)
         )
         if pid2 is None or starttime2 is None or boot_id2 is None or epoch2 is None:
             logger.warning(
@@ -2646,7 +2264,7 @@ async def get_traffic_snapshot(_: bool = Depends(verify_api_key)) -> Dict[str, A
             continue
 
         if epoch1 == epoch2 and pid1 == pid2 and starttime1 == starttime2 and boot_id1 == boot_id2:
-            tx_bytes, rx_bytes = _get_host_net_bytes()
+            tx_bytes, rx_bytes = await asyncio.to_thread(_get_host_net_bytes)
             users_by_service: Dict[str, Dict[str, Dict[str, int]]] = {
                 "vless": {},
                 "white_internet": {},
@@ -2967,6 +2585,7 @@ def _batch_sync_clients_sync(
                     len(req.clients) - idx,
                 )
                 break
+            clean_uuid = ""
             try:
                 clean_uuid = str(uuid_lib.UUID((item.uuid or "").strip())).lower()
                 desired_state = (
@@ -3001,6 +2620,10 @@ def _batch_sync_clients_sync(
                         )
                     else:
                         succeeded.append(clean_uuid)
+                elif isinstance(sync_res, dict) and sync_res.get("idempotent") is True:
+                    if getattr(item, "idempotency_key", None):
+                        pending_idempotency.append((item.idempotency_key, sync_res))
+                    succeeded.append(clean_uuid)
                 else:
                     init_states = (
                         sync_res.pop("initial_states", {})
@@ -3029,9 +2652,9 @@ def _batch_sync_clients_sync(
                         pending_idempotency.append((item.idempotency_key, sync_res))
                     succeeded.append(clean_uuid)
             except HTTPException as exc:
-                failed[str(item.uuid)] = str(exc.detail)
+                failed[clean_uuid or str(item.uuid)] = str(exc.detail)
             except Exception as exc:
-                failed[str(item.uuid)] = str(exc)
+                failed[clean_uuid or str(item.uuid)] = str(exc)
     finally:
         if pending_mutations:
             persist_error: Optional[Exception] = None

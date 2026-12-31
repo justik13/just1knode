@@ -405,21 +405,14 @@ apply_v2_hub_configuration() {
     if declare -F ensure_nginx_nofile_limits >/dev/null 2>&1; then
         ensure_nginx_nofile_limits
     fi
-    if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]]; then
-        systemctl restart nginx 2>/dev/null || systemctl reload nginx 2>/dev/null || true
-    elif [[ -z "$nginx_cfg_hash_before" || "$nginx_cfg_hash_before" != "$nginx_cfg_hash_after" ]] || ! systemctl is-active --quiet nginx; then
-        systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
-    fi
     deploy_xray_systemd_service
 
     local effective_applied_hash="${applied_hash:-$xray_cfg_hash_before}"
-    if [[ -n "$effective_applied_hash" && -n "$xray_cfg_hash_after" && "$effective_applied_hash" == "$xray_cfg_hash_after" ]] && systemctl is-active --quiet xray; then
-        if [[ -z "$applied_hash" ]]; then
-            _write_applied_xray_hash "$xray_cfg_hash_after"
-        fi
-        ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
-        ping_xray_api_health
-    else
+    local xray_changed_or_stopped=0
+    if [[ -z "$effective_applied_hash" || -z "$xray_cfg_hash_after" || "$effective_applied_hash" != "$xray_cfg_hash_after" ]] || ! systemctl is-active --quiet xray; then
+        xray_changed_or_stopped=1
+    fi
+    if [[ $xray_changed_or_stopped -eq 1 ]]; then
         if [[ "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" == "1" ]] && systemctl is-active --quiet xray 2>/dev/null; then
             log "Перезапуск Xray отложен до завершения обновления ядра."
         else
@@ -433,9 +426,20 @@ apply_v2_hub_configuration() {
                 return 1
             fi
             _write_applied_xray_hash "$xray_cfg_hash_after"
-            ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
-            ping_xray_api_health
         fi
+    elif [[ -z "$applied_hash" ]]; then
+        _write_applied_xray_hash "$xray_cfg_hash_after"
+    fi
+
+    if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]]; then
+        systemctl restart nginx 2>/dev/null || systemctl reload nginx 2>/dev/null || true
+    elif [[ -z "$nginx_cfg_hash_before" || "$nginx_cfg_hash_before" != "$nginx_cfg_hash_after" ]] || ! systemctl is-active --quiet nginx; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+    fi
+
+    if [[ $xray_changed_or_stopped -eq 0 || "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" != "1" ]]; then
+        ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
+        ping_xray_api_health
     fi
     _cleanup_apply_backups
 

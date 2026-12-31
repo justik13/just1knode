@@ -217,11 +217,36 @@ if fcntl:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
 try:
     data = {}
-    if os.path.exists(f) and os.path.getsize(f) > 0:
-        with open(f, 'r', encoding='utf-8', errors='replace') as fp:
-            loaded = json.load(fp)
-            if isinstance(loaded, dict):
+    if os.path.exists(f):
+        try:
+            if os.path.getsize(f) == 0:
+                raise ValueError('State file ' + str(f) + ' is empty (0 bytes)')
+            with open(f, 'r', encoding='utf-8', errors='replace') as fp:
+                loaded = json.load(fp)
+                if not isinstance(loaded, dict):
+                    raise ValueError('State file ' + str(f) + ' root must be a JSON object')
                 data = loaded
+        except Exception as e:
+            bak = f + '.corrupted.bak'
+            bak_saved = False
+            try:
+                if os.path.islink(bak) or os.path.lexists(bak):
+                    os.unlink(bak)
+                bak_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+                bak_fd = os.open(bak, bak_flags, 0o600)
+                try:
+                    with open(f, 'rb') as src_fp, os.fdopen(bak_fd, 'wb') as dst_fp:
+                        dst_fp.write(src_fp.read())
+                    bak_saved = True
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if bak_saved:
+                print('ОШИБКА: Поврежден файл состояния ' + str(f) + ' (' + str(e) + '). Резервная копия сохранена в ' + str(bak) + '. Запись прервана во избежание потери данных.', file=sys.stderr)
+            else:
+                print('ОШИБКА: Поврежден файл состояния ' + str(f) + ' (' + str(e) + '). Не удалось сохранить резервную копию. Запись прервана во избежание потери данных.', file=sys.stderr)
+            sys.exit(1)
 
     if action == 'set_json':
         data[arg1] = json.loads(arg2)

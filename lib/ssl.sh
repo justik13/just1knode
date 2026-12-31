@@ -56,7 +56,7 @@ CTR_FLAG="/run/just1knode_certbot_stopped_containers"
 rm -f "$FLAG" "$NGX_FLAG" "$CTR_FLAG" 2>/dev/null || true
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     if ! ufw status 2>/dev/null | grep -qE "(^|[[:space:]])80/tcp[[:space:]]+ALLOW"; then
-        if ufw allow 80/tcp comment "certbot temp http-01" >/dev/null 2>&1; then
+        if ufw allow 80/tcp comment "just1knode certbot verification" >/dev/null 2>&1; then
             touch "$FLAG" 2>/dev/null || true
         fi
     fi
@@ -266,6 +266,8 @@ ensure_domain_ssl_auto() {
     fi
 
     _cleanup_auto_ssl() {
+        local _rc=$?
+        trap - INT TERM RETURN
         if [[ $nginx_stopped -eq 1 ]]; then
             nginx_stopped=0
             systemctl start nginx 2>/dev/null || true
@@ -283,8 +285,9 @@ ensure_domain_ssl_auto() {
             ufw delete allow 80/tcp >/dev/null 2>&1 || true
             ufw delete allow 80 >/dev/null 2>&1 || true
         fi
+        return "$_rc"
     }
-    trap '_cleanup_auto_ssl' RETURN
+    trap '_cleanup_auto_ssl' INT TERM RETURN
 
     if systemctl is-active --quiet nginx 2>/dev/null; then
         if ss -tlnp 2>/dev/null | grep -E ':(80)[[:space:]]' | grep -q 'nginx'; then

@@ -80,13 +80,14 @@ assemble_v2_hub_config() {
         fi
     fi
 
-    local tmp_xray tmp_nginx meta_tmp
+    local tmp_xray tmp_nginx tmp_upstreams meta_tmp
     tmp_xray="$(mktemp "${cfg_file}.tmp.XXXXXX.json" 2>/dev/null || mktemp --suffix=.json "${cfg_file}.tmp.XXXXXX" 2>/dev/null || mktemp)"
     if [[ "$tmp_xray" != *.json ]]; then
         mv "$tmp_xray" "${tmp_xray}.json" 2>/dev/null || true
         tmp_xray="${tmp_xray}.json"
     fi
     tmp_nginx="$(mktemp "/tmp/just1k-ru-hub.tmp.XXXXXX" 2>/dev/null || mktemp)"
+    tmp_upstreams="$(mktemp "/tmp/just1k-xhttp-up.tmp.XXXXXX" 2>/dev/null || mktemp)"
     meta_tmp="$(mktemp "/tmp/just1k-meta.tmp.XXXXXX" 2>/dev/null || mktemp)"
 
     local script_root="${SCRIPT_DIR:-}"
@@ -99,12 +100,12 @@ assemble_v2_hub_config() {
     fi
 
     if ! python3 "$builder_py" \
-        "$state_file" "$clients_file" "${links_path_dummy:-_}" "$links_file" \
-        "$cfg_file" "$tmp_xray" "$tmp_nginx" \
+        "$state_file" "$clients_file" "$links_file" \
+        "$tmp_xray" "$tmp_nginx" "$tmp_upstreams" \
         "$xray_tls_dir" "$le_dir" "$cdn_specs_json" \
         "$broken_csv" "$ssl_reject_avail" > "$meta_tmp"
     then
-        rm -f "$tmp_xray" "$tmp_nginx" "$meta_tmp" 2>/dev/null || true
+        rm -f "$tmp_xray" "$tmp_nginx" "$tmp_upstreams" "$meta_tmp" 2>/dev/null || true
         return 1
     fi
 
@@ -136,7 +137,7 @@ print(
     ensure_xray_config_permissions "$tmp_xray"
     if ! "${XRAY_BIN:-/usr/local/bin/xray}" run -test -format json -config "$tmp_xray" >/dev/null 2>&1; then
         "${XRAY_BIN:-/usr/local/bin/xray}" run -test -format json -config "$tmp_xray" || true
-        rm -f "$tmp_xray" "$tmp_nginx" 2>/dev/null || true
+        rm -f "$tmp_xray" "$tmp_nginx" "$tmp_upstreams" 2>/dev/null || true
         warn "Ошибка валидации сгенерированной конфигурации Xray."
         return 1
     fi
@@ -179,11 +180,14 @@ print(
         cp -f "$tmp_nginx" "${nginx_dir}/sites-available/just1k-ru-hub.conf"
         chmod 644 "${nginx_dir}/sites-available/just1k-ru-hub.conf" 2>/dev/null || true
         ln -sf "${nginx_dir}/sites-available/just1k-ru-hub.conf" "${nginx_dir}/sites-enabled/just1k-ru-hub.conf"
+        if [[ -s "$tmp_upstreams" ]]; then
+            cp -f "$tmp_upstreams" "${nginx_dir}/conf.d/just1k-xhttp-upstreams.conf"
+            chmod 644 "${nginx_dir}/conf.d/just1k-xhttp-upstreams.conf" 2>/dev/null || true
+        fi
         if [[ -e "${nginx_dir}/sites-enabled/default" && ! -f "${nginx_dir}/sites-available/default.user.bak" ]]; then
             cp -L "${nginx_dir}/sites-enabled/default" "${nginx_dir}/sites-available/default.user.bak" 2>/dev/null || true
         fi
         rm -f "${nginx_dir}/sites-enabled/default" "${nginx_dir}/sites-enabled/just1k-fallback80.conf" "${nginx_dir}/conf.d/xhttp-map.conf" 2>/dev/null || true
-        sync_xhttp_upstreams_conf || true
     else
         rm -f "${nginx_dir}/sites-enabled/just1k-ru-hub.conf" "${nginx_dir}/sites-enabled/just1k-origin.conf" "${nginx_dir}/conf.d/xhttp-map.conf" "${nginx_dir}/conf.d/just1k-xhttp-upstreams.conf" 2>/dev/null || true
         if [[ "$fallback80_needed" == "true" ]]; then
@@ -197,7 +201,7 @@ print(
         _cur_role="$(get_state_val "role" "ru_hub" 2>/dev/null || echo "ru_hub")"
     fi
     _tune_nginx_main_conf "$_cur_role"
-    rm -f "$tmp_nginx" 2>/dev/null || true
+    rm -f "$tmp_nginx" "$tmp_upstreams" 2>/dev/null || true
 
     if ! nginx -t >/dev/null 2>&1; then
         nginx -t || true

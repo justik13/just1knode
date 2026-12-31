@@ -43,16 +43,14 @@ except Exception:
 if not isinstance(lk, dict):
     lk = {}
 ips = []
-for k in ("allowed_hub_ips", "allowed_ru_ips", "eu_hub_ips"):
-    for x in (lk.get(k) or []):
-        s = x.get("ip") if isinstance(x, dict) else x
-        s = str(s or "").strip()
-        if s and s not in ips:
-            ips.append(s)
-for arr_k in ("incoming_hubs", "incoming_eu_hubs"):
-    for item in (lk.get(arr_k) or []):
-        if isinstance(item, dict) and item.get("ip") and item["ip"] not in ips:
-            ips.append(item["ip"])
+for x in (lk.get("allowed_hub_ips") or []):
+    s = x.get("ip") if isinstance(x, dict) else x
+    s = str(s or "").strip()
+    if s and s not in ips:
+        ips.append(s)
+for item in (lk.get("incoming_hubs") or []):
+    if isinstance(item, dict) and item.get("ip") and item["ip"] not in ips:
+        ips.append(item["ip"])
 if not ips:
     print("    ⚪ Нет синхронизированных IP хабов (порт 443 закрыт от всех — Fail-Closed).")
 else:
@@ -83,13 +81,11 @@ except Exception:
 if not isinstance(lk, dict):
     lk = {}
 ips = set()
-for k in ("allowed_hub_ips", "allowed_ru_ips", "eu_hub_ips"):
-    for x in (lk.get(k) or []):
-        s = x.get("ip") if isinstance(x, dict) else x
-        if s: ips.add(str(s).strip())
-for arr_k in ("incoming_hubs", "incoming_eu_hubs"):
-    for item in (lk.get(arr_k) or []):
-        if isinstance(item, dict) and item.get("ip"): ips.add(item["ip"])
+for x in (lk.get("allowed_hub_ips") or []):
+    s = x.get("ip") if isinstance(x, dict) else x
+    if s: ips.add(str(s).strip())
+for item in (lk.get("incoming_hubs") or []):
+    if isinstance(item, dict) and item.get("ip"): ips.add(item["ip"])
 print(len(ips))
 PYEOF
 )"
