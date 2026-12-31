@@ -198,57 +198,21 @@ class XrayGrpcClient:
             result.setdefault(email, {"uplink": 0, "downlink": 0})[direction] += int(stat.value)
         return result
 
-    @staticmethod
-    def _aggregate_user_stats(resp) -> Dict[str, Dict[str, int]]:
-        result: Dict[str, Dict[str, int]] = {}
-        for user in resp.users:
-            email = user.email
-            if not email:
-                continue
-            result.setdefault(email, {"uplink": 0, "downlink": 0})
-            if user.traffic is not None:
-                result[email]["uplink"] += int(user.traffic.uplink)
-                result[email]["downlink"] += int(user.traffic.downlink)
-        return result
-
     def get_users_stats(self, reset: bool = False) -> Dict[str, Dict[str, int]]:
-        """Return traffic aggregated by email across all Xray inbounds.
-
-        QueryStats is authoritative for traffic accounting because it reads the
-        persistent user>>>email>>>traffic>>>direction counters. GetUsersStats
-        is retained as a compatibility fallback for cores that do not expose
-        those counters through QueryStats.
-        """
+        """Return traffic aggregated by email across all Xray inbounds via QueryStats."""
         if stats_cmd is None or stats_grpc is None:
             raise RuntimeError("Protobuf modules not loaded")
 
         with self._lock:
             channel = self._get_channel()
             stub = stats_grpc.StatsServiceStub(channel)
-            result = None
             try:
                 resp = stub.QueryStats(
                     stats_cmd.QueryStatsRequest(pattern="user>>>", reset=reset),
                     timeout=self.timeout,
                 )
-                result = self._aggregate_query_stats(resp)
-                if result is not None:
-                    return result
+                return self._aggregate_query_stats(resp)
             except grpc.RpcError as exc:
-                logger.warning("QueryStats(user>>>) failed: %s; trying GetUsersStats", exc)
-
-            try:
-                resp = stub.GetUsersStats(
-                    stats_cmd.GetUsersStatsRequest(include_traffic=True, reset=reset),
-                    timeout=self.timeout,
-                )
-                return self._aggregate_user_stats(resp)
-            except grpc.RpcError as exc:
-                if (
-                    result is not None
-                    and getattr(exc, "code", lambda: None)() == grpc.StatusCode.UNIMPLEMENTED
-                ):
-                    return result
-                logger.error("Both Xray traffic statistics APIs failed: %s", exc)
+                logger.error("QueryStats(user>>>) failed: %s", exc)
                 self.close()
                 raise

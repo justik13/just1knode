@@ -407,7 +407,7 @@ update_node_detached() {
     local env_name
     while IFS= read -r env_name; do
         env_args+=(-E "$env_name")
-    done < <(compgen -e | grep -E '^(JUST1KNODE_|JUST1KBOT_|XRAY_|FORCE$|INSTALL_DIR$|STATE_DIR$|STATE_FILE$|CLIENTS_FILE$|LINKS_FILE$|BACKUP_DIR$|BACKUP_RETENTION_COUNT$|LETSENCRYPT_DIR$|NGINX_CONF_DIR$|SYSTEMD_SYSTEM_DIR$|HTTP_PROXY$|HTTPS_PROXY$|http_proxy$|https_proxy$|NO_PROXY$|no_proxy$)' | grep -vx 'JUST1KNODE_INTERACTIVE' || true)
+    done < <(compgen -e | grep -E '^(JUST1KNODE_|XRAY_|FORCE$|INSTALL_DIR$|STATE_DIR$|STATE_FILE$|CLIENTS_FILE$|LINKS_FILE$|BACKUP_DIR$|BACKUP_RETENTION_COUNT$|LETSENCRYPT_DIR$|NGINX_CONF_DIR$|SYSTEMD_SYSTEM_DIR$|HTTP_PROXY$|HTTPS_PROXY$|http_proxy$|https_proxy$|NO_PROXY$|no_proxy$)' | grep -vx 'JUST1KNODE_INTERACTIVE' || true)
 
     tail -n 0 -F "$log_file" 2>/dev/null &
     local tail_pid=$!
@@ -460,9 +460,9 @@ update_node() {
     trap release_just1knode_lock RETURN EXIT
 
     info "1/4. Загрузка исходных модулей из репозитория GitHub..."
-    local repo_url="${JUST1KNODE_REPO_URL:-${JUST1KBOT_REPO_URL:-https://github.com/justik13/just1knode}}"
+    local repo_url="${JUST1KNODE_REPO_URL:-https://github.com/justik13/just1knode}"
     local node_dir="${INSTALL_DIR:-/opt/just1knode}"
-    local ref="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-${JUST1KBOT_REF:-${JUST1KBOT_BRANCH:-}}}}"
+    local ref="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-}}"
     if [[ -z "$ref" && -d "${node_dir}/.git" ]] && command -v git >/dev/null 2>&1; then
         ref="$(git -C "$node_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
         [[ "$ref" == "HEAD" ]] && ref=""
@@ -731,40 +731,31 @@ update_node() {
                 log "Модули ${node_dir} успешно обновлены и проверены."
             fi
 
-            # 4. Установка обновлений xray-api
+            # 4. Установка обновлений xray-api (единый вызов deploy_xray_api_service без двойного cp/pip)
             if [[ -d "${tmp_dir}/scripts/xray_api" && -d "$api_dir" ]]; then
-                if ! cp -a "${tmp_dir}/scripts/xray_api/." "${api_dir}/" 2>/dev/null; then
-                    rollback_node_components || true
-                    rm -rf "$tmp_tar" "$tmp_dir"
-                    error "Не удалось скопировать исходные файлы ${api_dir}. Обновление прервано."
-                    return 1
-                fi
-                if [[ -x "${api_dir}/venv/bin/pip" && -f "${api_dir}/requirements.txt" ]]; then
-                    if ! "${api_dir}/venv/bin/pip" install -q -r "${api_dir}/requirements.txt" --no-cache-dir; then
-                        rollback_node_components || true
-                        rm -rf "$tmp_tar" "$tmp_dir"
-                        error "Ошибка обновления зависимостей Python для xray-api. Обновление прервано."
-                        return 1
-                    fi
-                fi
-                ensure_xrayapi_user
-                chown -R root:xrayapi "$api_dir" 2>/dev/null || true
-                chmod -R 750 "$api_dir" 2>/dev/null || true
                 if [[ -f "${node_dir}/modules/xray/api.sh" ]]; then
-                    # Перезагружаем api.sh с диска, чтобы deploy_xray_api_service применил обновлённый unit-шаблон
+                    # Перезагружаем api.sh с диска, чтобы deploy_xray_api_service применил обновлённую логику и unit-шаблон
                     # shellcheck source=/dev/null
                     source "${node_dir}/modules/xray/api.sh"
                 fi
                 if declare -F deploy_xray_api_service >/dev/null 2>&1; then
-                    if ! deploy_xray_api_service; then
+                    if ! SCRIPT_DIR="$node_dir" deploy_xray_api_service; then
                         rollback_node_components || true
                         rm -rf "$tmp_tar" "$tmp_dir"
-                        error "Не удалось обновить unit и окружение службы xray-api. Обновление прервано."
+                        error "Не удалось обновить исходники, зависимости и unit службы xray-api. Обновление прервано."
                         return 1
                     fi
-                elif [[ -f "${api_dir}/xray-api.service" ]]; then
-                    cp "${api_dir}/xray-api.service" /etc/systemd/system/xray-api.service 2>/dev/null || true
-                    systemctl daemon-reload 2>/dev/null || true
+                else
+                    if ! cp -a "${tmp_dir}/scripts/xray_api/." "${api_dir}/" 2>/dev/null; then
+                        rollback_node_components || true
+                        rm -rf "$tmp_tar" "$tmp_dir"
+                        error "Не удалось скопировать исходные файлы ${api_dir}. Обновление прервано."
+                        return 1
+                    fi
+                    if [[ -f "${api_dir}/xray-api.service" ]]; then
+                        cp "${api_dir}/xray-api.service" "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/xray-api.service" 2>/dev/null || true
+                        systemctl daemon-reload 2>/dev/null || true
+                    fi
                 fi
                 if [[ "$api_was_active" == "true" ]]; then
                     systemctl reset-failed xray-api 2>/dev/null || true

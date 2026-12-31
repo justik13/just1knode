@@ -29,6 +29,7 @@ cat <<EOF > /etc/just1knode/state.json
   "country_code": "${LOCATION_CODE}",
   "modules": {
     "vless_tls": {"enabled": true},
+    "vless_xhttp": {"enabled": true},
     "cdn_yandex": {"enabled": true}
   }
 }
@@ -107,28 +108,12 @@ if role == "ru_hub":
             "streamSettings": {"network": "tcp", "security": "none"}
         },
         {
-            "tag": "just1k-vless-wi",
-            "listen": "0.0.0.0",
-            "port": 8081,
-            "protocol": "vless",
-            "settings": {"users": [], "decryption": "none"},
-            "streamSettings": {"network": "tcp", "security": "none"}
-        },
-        {
             "tag": "just1k-wl-default",
             "listen": "0.0.0.0",
             "port": 8082,
             "protocol": "vless",
             "settings": {"users": [], "decryption": "none"},
             "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {"path": "/wi-test-xhttp"}}
-        },
-        {
-            "tag": f"just1k-wl-inbound-{loc_code}",
-            "listen": "0.0.0.0",
-            "port": 8083,
-            "protocol": "vless",
-            "settings": {"users": [], "decryption": "none"},
-            "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {"path": f"/wi-test-xhttp-{loc_code}"}}
         }
     ])
 else:

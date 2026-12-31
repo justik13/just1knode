@@ -1,49 +1,15 @@
-import ipaddress
 import re
 import uuid as uuid_lib
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-
-def _validate_fqdn_strict(value: str) -> str:
-    dom = str(value or "").strip().lower().rstrip(".")
-    if not dom or len(dom) > 253:
-        raise ValueError("SNI domain must be non-empty FQDN")
-    try:
-        ipaddress.IPv4Address(dom)
-        raise ValueError("Bare IP address is forbidden as SNI (Zero-Signature requires FQDN)")
-    except ValueError as e:
-        if "forbidden as SNI" in str(e):
-            raise
-    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", dom):
-        raise ValueError(f"Invalid FQDN format for SNI: {dom}")
-    return dom
-
-
-def _validate_ipv4_strict(value: str) -> str:
-    raw = str(value or "").strip()
-    ipaddress.IPv4Address(raw)
-    return raw
-
-
-def _validate_uuid_strict(value: str) -> str:
-    return str(uuid_lib.UUID(str(value or "").strip())).lower()
-
-
-_SAFE_NGINX_PATH_RE = re.compile(r"^/[A-Za-z0-9._/~-]+$")
-
-
-def _validate_nginx_path_strict(value: Any) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError("Location path must be a non-empty string")
-    if len(value) > 256:
-        raise ValueError("Location path exceeds maximum length of 256 characters")
-    if not value.startswith("/") or ".." in value:
-        raise ValueError(f"Invalid location path: {value!r}")
-    if not _SAFE_NGINX_PATH_RE.fullmatch(value) or not value.rstrip("/"):
-        raise ValueError(f"Location path contains forbidden characters: {value!r}")
-    return value
+from validators import (
+    validate_fqdn_strict as _validate_fqdn_strict,
+    validate_ipv4_strict as _validate_ipv4_strict,
+    validate_secret_path_strict,
+    validate_uuid_strict as _validate_uuid_strict,
+)
 
 
 class ClientSyncRequest(BaseModel):
@@ -124,21 +90,6 @@ class InventoryRequest(BaseModel):
         None, description="Optional service filter: 'vless' or 'white_internet'"
     )
 
-
-def validate_secret_path_strict(value: Any, *, field_name: str = "path", max_len: int = 256) -> str:
-    cleaned = str(value or "").strip().rstrip("/")
-    validated = _validate_nginx_path_strict(cleaned)
-    if (
-        len(validated) < 3
-        or len(validated) > max_len
-        or "//" in validated
-        or validated in ("/.", "/sub", "/std", "/none")
-        or "/./" in validated
-        or validated.endswith("/.")
-        or validated.startswith(("/sub/", "/std/"))
-    ):
-        raise ValueError(f"Invalid {field_name}: {value!r}")
-    return validated
 
 
 class BridgeSpec(BaseModel):
@@ -254,7 +205,8 @@ class BiPresetPoolSpec(BaseModel):
 
 class NodeLinksSectionSpec(BaseModel):
     bridges: List[BridgeSpec] = Field(default_factory=list)
-    locations: List[Dict[str, Any]] = Field(default_factory=list)
+    # Retained as optional no-op for zero-downtime rolling upgrades with older bots.
+    locations: Optional[Any] = None
     preset_pools: Optional[List[BiPresetPoolSpec]] = None
     secret_base_path: Optional[str] = Field(default=None, max_length=128)
 
@@ -267,23 +219,6 @@ class NodeLinksSectionSpec(BaseModel):
         if not cleaned:
             return None
         return validate_secret_path_strict(cleaned, field_name="secret_base_path")
-
-    @field_validator("locations")
-    @classmethod
-    def validate_locations_paths(cls, locations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        for loc in locations:
-            if not isinstance(loc, dict):
-                raise ValueError("Each location entry must be an object")
-            if "path" in loc and loc["path"] is not None:
-                loc["path"] = _validate_nginx_path_strict(loc["path"])
-            if "paths" in loc and loc["paths"] is not None:
-                if not isinstance(loc["paths"], dict):
-                    raise ValueError("location.paths must be a mapping of CDN key to path")
-                validated_paths: Dict[str, str] = {}
-                for k, v in loc["paths"].items():
-                    validated_paths[str(k)] = _validate_nginx_path_strict(v)
-                loc["paths"] = validated_paths
-        return locations
 
 
 class NodeLinksUpdateRequest(BaseModel):

@@ -17,9 +17,9 @@ def _run_builder(
     state_path = tmp_path / "state.json"
     clients_path = tmp_path / "clients.json"
     links_path = tmp_path / "links.json"
-    cur_cfg_path = tmp_path / "current_config.json"
     out_xray_path = tmp_path / "xray_config.json"
     out_nginx_path = tmp_path / "nginx.conf"
+    out_upstreams_path = tmp_path / "upstreams.conf"
 
     state_path.write_text(json.dumps(state), encoding="utf-8")
     clients_path.write_text(json.dumps(clients or {"clients": {}}), encoding="utf-8")
@@ -31,11 +31,10 @@ def _run_builder(
             str(CONFIG_BUILDER),
             str(state_path),
             str(clients_path),
-            "_",
             str(links_path),
-            str(cur_cfg_path),
             str(out_xray_path),
             str(out_nginx_path),
+            str(out_upstreams_path),
             str(tmp_path / "tls"),
             str(tmp_path / "le"),
             json.dumps(cdn_specs or {}),

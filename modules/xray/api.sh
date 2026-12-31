@@ -12,8 +12,8 @@ STATE_DIR="${STATE_DIR:-/etc/just1knode}"
 STATE_FILE="${STATE_FILE:-${STATE_DIR}/state.json}"
 CLIENTS_FILE="${CLIENTS_FILE:-${STATE_DIR}/clients.json}"
 
-JUST1KNODE_REPO_URL="${JUST1KNODE_REPO_URL:-${JUST1KBOT_REPO_URL:-https://github.com/justik13/just1knode}}"
-JUST1KNODE_REF="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-${JUST1KBOT_REF:-${JUST1KBOT_BRANCH:-}}}}"
+JUST1KNODE_REPO_URL="${JUST1KNODE_REPO_URL:-https://github.com/justik13/just1knode}"
+JUST1KNODE_REF="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-}}"
 if [[ -z "$JUST1KNODE_REF" && -d "${INSTALL_DIR:-/opt/just1knode}/.git" ]] && command -v git >/dev/null 2>&1; then
     JUST1KNODE_REF="$(git -C "${INSTALL_DIR:-/opt/just1knode}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
     [[ "$JUST1KNODE_REF" == "HEAD" ]] && JUST1KNODE_REF=""
@@ -61,8 +61,11 @@ deploy_xray_api_sources() {
     done
 
     if [[ -n "$project_xray_api" ]]; then
-        log "Копирование локальных исходников агента xray-api из репозитория..."
-        cp -r "$project_xray_api"/* "${XRAY_API_DIR}/"
+        log "Копирование локальных исходников агента xray-api из репозитория (с очисткой устаревших .py)..."
+        if [[ -d "${XRAY_API_DIR}" ]]; then
+            find "${XRAY_API_DIR}" -maxdepth 1 -type f -name '*.py' -delete 2>/dev/null || true
+        fi
+        cp -a "$project_xray_api"/. "${XRAY_API_DIR}/"
     elif [[ -f "${XRAY_API_DIR}/app.py" ]]; then
         log "Использование существующих исходников xray-api в ${XRAY_API_DIR}..."
     else
@@ -354,7 +357,6 @@ harden_node_permissions() {
 
 deploy_xray_api_service() {
     local api_key="${1:-}"
-    local cdn_domain="${2:-}"
 
     if [[ -z "$api_key" && -f "${XRAY_API_CONFIG_ENV}" ]]; then
         api_key="$(grep -m1 '^XRAY_API_KEY=' "${XRAY_API_CONFIG_ENV}" 2>/dev/null | cut -d= -f2- || true)"
@@ -362,9 +364,6 @@ deploy_xray_api_service() {
     if [[ -z "$api_key" ]]; then
         warn "XRAY_API_KEY не передан и отсутствует в ${XRAY_API_CONFIG_ENV}."
         return 1
-    fi
-    if [[ -z "$cdn_domain" && -f "${XRAY_API_CONFIG_ENV}" ]]; then
-        cdn_domain="$(grep -m1 '^CDN_DOMAIN=' "${XRAY_API_CONFIG_ENV}" 2>/dev/null | cut -d= -f2- || true)"
     fi
 
     if ! ensure_xrayapi_user; then
@@ -388,7 +387,6 @@ APPLY_PENDING_PATH=${STATE_DIR}/.apply_pending
 MODULE_ERRORS_PATH=${STATE_DIR}/module_errors.json
 EPOCH_FILE_PATH=${XRAY_API_LIB}/epoch.json
 STATE_FILE_PATH=${STATE_FILE}
-CDN_DOMAIN=${cdn_domain}
 EOF
 
     chmod 640 "${XRAY_API_CONFIG_ENV}"
@@ -410,37 +408,17 @@ EOF
         chmod -R 755 "${XRAY_API_DIR}/venv" 2>/dev/null || true
     fi
 
-    cat > "${SYSTEMD_SYSTEM_DIR}/xray-api.service" <<EOF
-[Unit]
-Description=Just1kNode Xray API Agent
-After=network.target xray.service
-Wants=xray.service
-StartLimitIntervalSec=30
-StartLimitBurst=15
-
-[Service]
-Type=simple
-User=xrayapi
-Group=xrayapi
-UMask=0007
-WorkingDirectory=${XRAY_API_DIR}
-Environment=MALLOC_ARENA_MAX=2
-EnvironmentFile=${XRAY_API_CONFIG_ENV}
-ExecStart=${XRAY_API_DIR}/venv/bin/uvicorn app:app --host 127.0.0.1 --port 5001 --workers 1 --limit-concurrency 32 --timeout-keep-alive 5 --proxy-headers --forwarded-allow-ips=127.0.0.1 --log-level info
-Restart=always
-RestartSec=3
-LimitNOFILE=65535
-MemoryHigh=128M
-MemoryMax=192M
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-NoNewPrivileges=true
-ReadWritePaths=${STATE_DIR} ${XRAY_API_LIB}
-
-[Install]
-WantedBy=multi-user.target
-EOF
+    local service_tpl="${XRAY_API_DIR}/xray-api.service"
+    if [[ ! -f "$service_tpl" ]]; then
+        warn "Шаблон ${service_tpl} не найден."
+        return 1
+    fi
+    sed -e "s|/opt/xray-api|${XRAY_API_DIR}|g" \
+        -e "s|/etc/xray-api/config.env|${XRAY_API_CONFIG_ENV}|g" \
+        -e "s|/etc/just1knode|${STATE_DIR}|g" \
+        -e "s|/var/lib/xray-api|${XRAY_API_LIB}|g" \
+        "$service_tpl" > "${SYSTEMD_SYSTEM_DIR}/xray-api.service"
+    chmod 644 "${SYSTEMD_SYSTEM_DIR}/xray-api.service" 2>/dev/null || true
 
     systemctl daemon-reload
     systemctl enable --now xray-api
