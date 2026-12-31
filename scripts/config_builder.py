@@ -367,14 +367,14 @@ def main():
         key = os.path.join(xray_tls_dir, "privkey.pem")
         return pem, key
 
-    def build_tls_settings(c_file, k_file, target_dom=None, alpn=None):
+    def build_tls_settings(c_file, k_file, target_dom=None, alpn=None, reject_unknown_sni=False):
         certificates = [{"certificateFile": c_file, "keyFile": k_file}]
         if target_dom and target_dom != domain:
             dc, dk = cert_pair(domain)
             if (dc, dk) != (c_file, k_file) and os.path.exists(dc) and os.path.exists(dk):
                 certificates.append({"certificateFile": dc, "keyFile": dk})
         return {
-            "rejectUnknownSni": False,
+            "rejectUnknownSni": bool(reject_unknown_sni),
             "minVersion": "1.2",
             "alpn": list(alpn) if alpn else ["http/1.1"],
             "certificates": certificates,
@@ -1304,7 +1304,13 @@ def main():
                 em = str(item.get("route_user") or f"ingress-{clean_code(item.get('code'), 'rt')}@just1k")
                 add_hub_client(str(item["ingress_uuid"]).strip(), em, override=bool(item.get("route_user")))
 
-        eu_tls_settings = build_tls_settings(c_file, k_file, domain, alpn=["h2", "http/1.1"])
+        eu_tls_settings = build_tls_settings(
+            c_file,
+            k_file,
+            domain,
+            alpn=["h2", "http/1.1"],
+            reject_unknown_sni=True,
+        )
         if bridge_transport == "xhttp":
             eu_inbound_settings = {
                 "users": list(in_clients_map.values()),
@@ -1497,7 +1503,7 @@ def main():
             "streamSettings": {
                 "network": "tcp",
                 "security": "tls",
-                "tlsSettings": build_tls_settings(c_file, k_file, domain),
+                "tlsSettings": build_tls_settings(c_file, k_file, domain, reject_unknown_sni=True),
             },
         })
         cfg["routing"]["domainStrategy"] = "IPOnDemand"
