@@ -739,7 +739,7 @@ update_node() {
                     source "${node_dir}/modules/xray/api.sh"
                 fi
                 if declare -F deploy_xray_api_service >/dev/null 2>&1; then
-                    if ! deploy_xray_api_service; then
+                    if ! SCRIPT_DIR="$node_dir" deploy_xray_api_service; then
                         rollback_node_components || true
                         rm -rf "$tmp_tar" "$tmp_dir"
                         error "Не удалось обновить исходники, зависимости и unit службы xray-api. Обновление прервано."
