@@ -1058,7 +1058,11 @@ check_antiabuse_rules() {
 
     if command -v ip6tables >/dev/null 2>&1; then
         local _ipv6_disabled="0"
-        [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && _ipv6_disabled="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
+        if [[ ! -d /proc/sys/net/ipv6 ]]; then
+            _ipv6_disabled="1"
+        elif [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]]; then
+            _ipv6_disabled="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
+        fi
         if [[ "$_ipv6_disabled" != "1" ]]; then
             ip6tables -L JUST1KNODE-ANTIABUSE >/dev/null 2>&1 || missing=$((missing + 1))
             ip6tables -C FORWARD -j JUST1KNODE-ANTIABUSE 2>/dev/null || missing=$((missing + 1))
@@ -1112,9 +1116,11 @@ apply_antiabuse_protection() {
     fi
 
     # IPv6 defense-in-depth (in case hypervisor rejects disable_ipv6=1)
-    if command -v ip6tables >/dev/null 2>&1; then
+    if command -v ip6tables >/dev/null 2>&1 && [[ -d /proc/sys/net/ipv6 ]]; then
         local _ipv6_disabled="0"
-        [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && _ipv6_disabled="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
+        if [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]]; then
+            _ipv6_disabled="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
+        fi
         local _ip6_ok=1
         ip6tables -N JUST1KNODE-ANTIABUSE 2>/dev/null || true
         if ip6tables -F JUST1KNODE-ANTIABUSE 2>/dev/null; then
