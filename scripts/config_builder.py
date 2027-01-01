@@ -633,7 +633,7 @@ def build_ru_hub_nginx(
             clean_p = loc_prefix.rstrip("/") or "/sub"
             return (
                 f"    location ^~ {clean_p}/ {{\n"
-                '        if ($request_uri ~* "(%2e|%2f|%5c|\\.\\.)") {\n'
+                '        if ($request_uri ~* "(%2e|%2f|%5c|%252e|%252f|%255c|%00|\\\\|\\.\\.)") {\n'
                 "            return 400;\n"
                 "        }\n"
                 '        if ($request_method !~ "^(GET|HEAD|POST)$") {\n'

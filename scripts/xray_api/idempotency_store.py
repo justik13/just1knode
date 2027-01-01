@@ -169,7 +169,7 @@ def _resolve_idempotency_db_path() -> Path:
         return Path(env_path)
     if os.getenv("CLIENTS_FILE_PATH"):
         return Path(os.getenv("CLIENTS_FILE_PATH")).parent / "idempotency.db"
-    default_path = Path("/etc/just1knode/idempotency.db")
+    default_path = Path("/etc/just1knode/api/idempotency.db")
     try:
         default_path.parent.mkdir(parents=True, exist_ok=True)
         return default_path

@@ -57,7 +57,7 @@ _eu_hub_show_ru_whitelist() {
     echo -e "    Bridge UUID: ${YELLOW}${t_uuid}${NC}\n"
 
     echo -e "  ${BOLD}Разрешённые IP РУ ХАБов (синхронизированы ботом в links.json):${NC}"
-    python3 - "${LINKS_FILE:-${STATE_DIR:-/etc/just1knode}/links.json}" "$relay_port" <<'PYEOF'
+    python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" "$relay_port" <<'PYEOF'
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as fp:
@@ -216,7 +216,7 @@ _eu_hub_manage_exits() {
     while true; do
         clear
         title "ВЫХОДНЫЕ НОДЫ (links.json)"
-        python3 - "${LINKS_FILE:-${STATE_DIR:-/etc/just1knode}/links.json}" <<'PYEOF'
+        python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF'
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as fp:
@@ -269,7 +269,7 @@ eu_hub_menu() {
         relay_port="$(_eu_hub_get_relay_port)"
         bridge_transport="$(_eu_hub_get_bridge_transport)"
         bridge_fp="$(_eu_hub_get_bridge_fp)"
-        counts="$(python3 - "${LINKS_FILE:-${STATE_DIR:-/etc/just1knode}/links.json}" <<'PYEOF' 2>/dev/null || echo "0|0|0"
+        counts="$(python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF' 2>/dev/null || echo "0|0|0"
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as fp:

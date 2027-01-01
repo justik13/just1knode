@@ -468,6 +468,10 @@ update_node() {
         [[ "$ref" == "HEAD" ]] && ref=""
     fi
     ref="${ref:-$(get_state_val "repo_ref" "main")}"
+    if [[ ! "$ref" =~ ^[A-Za-z0-9._/-]+$ || "$ref" == *".."* || "$ref" == -* || "$ref" == /* ]]; then
+        error "Небезопасный repo_ref '${ref}'. Обновление прервано."
+        return 1
+    fi
     local tmp_tar
     tmp_tar="$(mktemp /tmp/just1knode_update.XXXXXX.tar.gz 2>/dev/null || mktemp)"
     local tmp_dir

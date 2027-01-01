@@ -271,7 +271,7 @@ load_all_transport_modules
 
 # Вспомогательные хелперы статуса для интерфейса v2
 get_bot_connection_label() {
-    local status_file="${STATE_DIR:-/etc/just1knode}/bot_status.json"
+    local status_file="${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/bot_status.json"
     if [[ ! -f "$status_file" ]]; then
         echo -e "${YELLOW}⚪ Ожидает добавления${NC}"
         return 0
@@ -993,7 +993,7 @@ run_doctor() {
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
         log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
         local bridge_probe_res
-        bridge_probe_res=$(python3 - "${LINKS_FILE:-/etc/just1knode/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
+        bridge_probe_res=$(python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
 import json, os, socket, ssl, sys, time
 links_path = sys.argv[1]
 node_role = sys.argv[2] if len(sys.argv) > 2 else ""

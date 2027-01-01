@@ -482,7 +482,8 @@ apply_pending_node_updates() {
     fi
 
     local state_dir="${STATE_DIR:-/etc/just1knode}"
-    local pending_file="${APPLY_PENDING_PATH:-${state_dir}/.apply_pending}"
+    local api_state_dir="${API_STATE_DIR:-${state_dir}/api}"
+    local pending_file="${APPLY_PENDING_PATH:-${api_state_dir}/.apply_pending}"
     local running_file="${state_dir}/.apply_running"
     local result_file="${state_dir}/last_apply.json"
 

@@ -55,8 +55,8 @@ PYEOF
 assemble_v2_hub_config() {
     local cfg_file="${XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
     local state_file="${STATE_FILE:-/etc/just1knode/state.json}"
-    local clients_file="${CLIENTS_FILE:-/etc/just1knode/clients.json}"
-    local links_file="${LINKS_FILE:-${STATE_DIR:-/etc/just1knode}/links.json}"
+    local clients_file="${CLIENTS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/clients.json}"
+    local links_file="${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}"
     local nginx_dir="${NGINX_CONF_DIR:-/etc/nginx}"
     local le_dir="${LETSENCRYPT_DIR:-/etc/letsencrypt}"
     local xray_tls_dir="${XRAY_CONFIG_DIR:-/usr/local/etc/xray}/tls"

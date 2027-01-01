@@ -765,7 +765,7 @@ heal_node_firewall_and_stealth() {
     fi
 
     # 5. Роли v2 периметра (Zero-Trust: 443 для мира открыт ТОЛЬКО на ru_hub с включённым транспортом)
-    local links_file="${LINKS_FILE:-${STATE_DIR:-/etc/just1knode}/links.json}"
+    local links_file="${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}"
     local state_file="${STATE_FILE:-/etc/just1knode/state.json}"
 
     _ufw_sync_whitelist_port() {
@@ -1103,25 +1103,33 @@ apply_antiabuse_protection() {
 
     # IPv6 defense-in-depth (in case hypervisor rejects disable_ipv6=1)
     if command -v ip6tables >/dev/null 2>&1; then
+        local _ipv6_disabled="0"
+        [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && _ipv6_disabled="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
+        local _ip6_ok=1
         ip6tables -N JUST1KNODE-ANTIABUSE 2>/dev/null || true
         if ip6tables -F JUST1KNODE-ANTIABUSE 2>/dev/null; then
             if ip6tables -m mark --help >/dev/null 2>&1; then
                 local _priv6_cidr
                 for _priv6_cidr in ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 fc00::/7 fe80::/10 ff00::/8; do
-                    ip6tables -A JUST1KNODE-ANTIABUSE -m mark --mark 255 -d "$_priv6_cidr" -j DROP 2>/dev/null || true
+                    ip6tables -A JUST1KNODE-ANTIABUSE -m mark --mark 255 -d "$_priv6_cidr" -j DROP 2>/dev/null || _ip6_ok=0
                 done
             fi
-            ip6tables -A JUST1KNODE-ANTIABUSE -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null || true
-            ip6tables -A JUST1KNODE-ANTIABUSE -p tcp --dport 6881:6889 -j DROP 2>/dev/null || true
-            ip6tables -A JUST1KNODE-ANTIABUSE -p udp --dport 6881:6889 -j DROP 2>/dev/null || true
+            ip6tables -A JUST1KNODE-ANTIABUSE -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null || _ip6_ok=0
+            ip6tables -A JUST1KNODE-ANTIABUSE -p tcp --dport 6881:6889 -j DROP 2>/dev/null || _ip6_ok=0
+            ip6tables -A JUST1KNODE-ANTIABUSE -p udp --dport 6881:6889 -j DROP 2>/dev/null || _ip6_ok=0
             if ip6tables -C FORWARD -j JUST1KNODE-ANTIABUSE >/dev/null 2>&1; then
                 ip6tables -D FORWARD -j JUST1KNODE-ANTIABUSE 2>/dev/null || true
             fi
-            ip6tables -I FORWARD 1 -j JUST1KNODE-ANTIABUSE 2>/dev/null || true
+            ip6tables -I FORWARD 1 -j JUST1KNODE-ANTIABUSE 2>/dev/null || _ip6_ok=0
             if ip6tables -C OUTPUT -j JUST1KNODE-ANTIABUSE >/dev/null 2>&1; then
                 ip6tables -D OUTPUT -j JUST1KNODE-ANTIABUSE 2>/dev/null || true
             fi
-            ip6tables -I OUTPUT 1 -j JUST1KNODE-ANTIABUSE 2>/dev/null || true
+            ip6tables -I OUTPUT 1 -j JUST1KNODE-ANTIABUSE 2>/dev/null || _ip6_ok=0
+        else
+            _ip6_ok=0
+        fi
+        if [[ $_ip6_ok -ne 1 && "$_ipv6_disabled" != "1" ]]; then
+            warn "Не удалось применить полный набор IPv6-правил JUST1KNODE-ANTIABUSE (при этом disable_ipv6 != 1)."
         fi
     fi
 

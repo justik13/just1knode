@@ -9,6 +9,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import threading
 import time
 import uuid as uuid_lib
@@ -82,18 +83,27 @@ CLIENTS_FILE_PATH = Path(os.getenv("CLIENTS_FILE_PATH", "/etc/just1knode/clients
 STATE_FILE_PATH = Path(os.getenv("STATE_FILE_PATH", "/etc/just1knode/state.json"))
 
 
+def _api_state_dir() -> Path:
+    env_p = os.getenv("API_STATE_DIR")
+    if env_p:
+        return Path(env_p)
+    if os.getenv("CLIENTS_FILE_PATH"):
+        return CLIENTS_FILE_PATH.parent
+    return STATE_FILE_PATH.parent
+
+
 def _links_file_path() -> Path:
     env_p = os.getenv("LINKS_FILE_PATH")
     if env_p:
         return Path(env_p)
-    return STATE_FILE_PATH.parent / "links.json"
+    return _api_state_dir() / "links.json"
 
 
 def _apply_pending_path() -> Path:
     env_p = os.getenv("APPLY_PENDING_PATH")
     if env_p:
         return Path(env_p)
-    return STATE_FILE_PATH.parent / ".apply_pending"
+    return _api_state_dir() / ".apply_pending"
 
 
 APPLY_RUNNING_STALE_SEC = 150
@@ -118,15 +128,11 @@ def _is_apply_in_progress() -> bool:
         time.time() - st_mtime > APPLY_RUNNING_STALE_SEC
     ):
         logger.warning(
-            "Stale .apply_running detected at %s (mtime=%.0f, boot_time=%s); clearing",
+            "Stale .apply_running detected at %s (mtime=%.0f, boot_time=%s); ignoring",
             running_path,
             st_mtime,
             f"{boot_time:.0f}" if boot_time is not None else "unknown",
         )
-        try:
-            running_path.unlink(missing_ok=True)
-        except Exception as exc:
-            logger.debug("Could not unlink stale %s: %s", running_path, exc)
         return False
     return True
 
@@ -181,16 +187,17 @@ def _record_bot_activity(bot_ip: Optional[str] = None) -> None:
     global _last_bot_status_ts, _last_bot_status_ip
     now = time.time()
     clean_ip = (bot_ip or "").strip()
+    api_dir = _api_state_dir()
+    status_path = api_dir / "bot_status.json"
     if (
         (now - _last_bot_status_ts) < BOT_STATUS_WRITE_INTERVAL
         and clean_ip == _last_bot_status_ip
-        and (STATE_FILE_PATH.parent / "bot_status.json").exists()
+        and status_path.exists()
     ):
         return
-    if not STATE_FILE_PATH.parent.exists():
+    if not api_dir.exists():
         return
-    status_path = STATE_FILE_PATH.parent / "bot_status.json"
-    tmp_path = STATE_FILE_PATH.parent / f"bot_status.{uuid_lib.uuid4().hex[:8]}.tmp"
+    tmp_path = api_dir / f"bot_status.{uuid_lib.uuid4().hex[:8]}.tmp"
     payload = {
         "connected": True,
         "last_seen_at": int(now),
@@ -212,7 +219,7 @@ def _record_bot_activity(bot_ip: Optional[str] = None) -> None:
 
 def get_bot_status() -> Dict[str, Any]:
     """Read persisted bot heartbeat status safely without raising."""
-    status_path = STATE_FILE_PATH.parent / "bot_status.json"
+    status_path = _api_state_dir() / "bot_status.json"
     if status_path.exists():
         try:
             data = json.loads(status_path.read_text(encoding="utf-8"))
@@ -1758,10 +1765,22 @@ def verify_api_key(
 
 
 def get_node_state_metadata() -> Dict[str, Any]:
-    """Load node state.json metadata safely without locking."""
+    """Load node state.json metadata safely without locking or following symlinks."""
     if STATE_FILE_PATH.exists():
         try:
-            with open(STATE_FILE_PATH, "r", encoding="utf-8") as f:
+            open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(STATE_FILE_PATH, open_flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return {}
+            except Exception:
+                os.close(fd)
+                raise
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
                     return data
@@ -2554,6 +2573,7 @@ def _batch_sync_clients_sync(
     failed: Dict[str, str] = {}
     pending_mutations: List[tuple[str, bool, Optional[int], Optional[str], str, Dict[str, str]]] = []
     pending_idempotency: List[tuple[str, Dict[str, Any]]] = []
+    seen_batch_idem: Dict[str, tuple[str, str]] = {}
     try:
         preloaded_entries = client_store.load_client_entries()
     except Exception as exc:
@@ -2602,11 +2622,21 @@ def _batch_sync_clients_sync(
                     else "disabled"
                 )
                 item_idem_key = getattr(item, "idempotency_key", None)
-                if item_idem_key and item_idem_key in completed_idempotent_ops:
-                    cached_idem = _sync_client_cached_lookup_sync(item, clean_uuid, desired_state)
-                    if cached_idem is not None:
-                        succeeded.append(clean_uuid)
+                if item_idem_key:
+                    prev_batch = seen_batch_idem.get(item_idem_key)
+                    if prev_batch is not None:
+                        if prev_batch != (clean_uuid, desired_state):
+                            failed[clean_uuid] = f"Idempotency key '{item_idem_key}' reused within batch with different parameters"
+                        else:
+                            succeeded.append(clean_uuid)
                         continue
+                    if item_idem_key in completed_idempotent_ops:
+                        cached_idem = _sync_client_cached_lookup_sync(item, clean_uuid, desired_state)
+                        if cached_idem is not None:
+                            seen_batch_idem[item_idem_key] = (clean_uuid, desired_state)
+                            succeeded.append(clean_uuid)
+                            continue
+                    seen_batch_idem[item_idem_key] = (clean_uuid, desired_state)
                 sync_res = _sync_client_unlocked_sync(
                     item,
                     clean_uuid,
