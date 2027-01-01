@@ -8,8 +8,29 @@ import uuid as uuid_lib
 from typing import Any
 
 SAFE_NGINX_PATH_RE = re.compile(r"^/[A-Za-z0-9._/~-]+$")
+SAFE_ROUTE_USER_RE = re.compile(r"^[A-Za-z0-9._@:-]{1,128}$")
+_FORBIDDEN_ROUTE_USER_PREFIXES = ("regexp:", "domain:", "keyword:", "full:", "geosite:")
 FQDN_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 CLEAN_CODE_RE = re.compile(r"[^a-z0-9_-]")
+
+
+def is_valid_route_user(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    cleaned = val.strip()
+    if not cleaned or len(cleaned) > 128 or ">>>" in cleaned:
+        return False
+    lower = cleaned.lower()
+    if lower.startswith(_FORBIDDEN_ROUTE_USER_PREFIXES):
+        return False
+    return bool(SAFE_ROUTE_USER_RE.fullmatch(cleaned))
+
+
+def validate_route_user_strict(val: Any) -> str:
+    cleaned = str(val or "").strip()
+    if not is_valid_route_user(cleaned):
+        raise ValueError(f"Invalid route_user: {val!r}")
+    return cleaned
 
 VALID_BRIDGE_TRANSPORTS = frozenset({"vision", "xhttp"})
 VALID_BRIDGE_DIRECTIONS = frozenset({"forward", "reverse"})

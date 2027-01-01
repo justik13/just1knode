@@ -160,7 +160,7 @@ if [[ -d "$XRAY_TLS_DIR" ]]; then
         chown -Rh root:xrayapi "$XRAY_TLS_DIR" 2>/dev/null || true
         chmod 750 "$XRAY_TLS_DIR" 2>/dev/null || true
         find "$XRAY_TLS_DIR" -maxdepth 1 -type l -delete 2>/dev/null || true
-        find "$XRAY_TLS_DIR" -maxdepth 1 -type f -name "*privkey.pem" -exec chmod 640 {} + 2>/dev/null || true
+        find "$XRAY_TLS_DIR" -maxdepth 1 -type f -name "*privkey.pem" -exec chown root:root {} + -exec chmod 600 {} + 2>/dev/null || true
         find "$XRAY_TLS_DIR" -maxdepth 1 -type f -name "*fullchain.pem" -exec chmod 644 {} + 2>/dev/null || true
     else
         chmod 750 "$XRAY_TLS_DIR" 2>/dev/null || true
@@ -184,6 +184,10 @@ EOF
 sync_xray_tls_cert_files() {
     local domain="$1"
     local prefix="${2:-}"
+    if ! validate_fqdn "$domain"; then
+        warn "sync_xray_tls_cert_files: отклонен небезопасный домен '${domain}'."
+        return 1
+    fi
     local le_live="${LETSENCRYPT_DIR:-/etc/letsencrypt}/live/${domain}"
     local xray_tls_dir="${XRAY_CONFIG_DIR:-/usr/local/etc/xray}/tls"
     [[ -f "${le_live}/fullchain.pem" && -f "${le_live}/privkey.pem" ]] || return 1
@@ -207,16 +211,19 @@ sync_xray_tls_cert_files() {
         else
             src="${le_live}/privkey.pem"
         fi
-        install -m 640 "$src" "${xray_tls_dir}/${t}" 2>/dev/null || cp -f "$src" "${xray_tls_dir}/${t}"
-        if getent group xrayapi >/dev/null 2>&1; then
-            chown root:xrayapi "${xray_tls_dir}/${t}" 2>/dev/null || true
-            if [[ "$t" == *fullchain.pem ]]; then
+        if [[ "$t" == *fullchain.pem ]]; then
+            install -m 644 "$src" "${xray_tls_dir}/${t}" 2>/dev/null || cp -f "$src" "${xray_tls_dir}/${t}"
+            if getent group xrayapi >/dev/null 2>&1; then
+                chown root:xrayapi "${xray_tls_dir}/${t}" 2>/dev/null || true
                 chmod 644 "${xray_tls_dir}/${t}" 2>/dev/null || true
             else
-                chmod 640 "${xray_tls_dir}/${t}" 2>/dev/null || true
+                chown root:nogroup "${xray_tls_dir}/${t}" 2>/dev/null || true
+                chmod 644 "${xray_tls_dir}/${t}" 2>/dev/null || true
             fi
         else
-            chown root:nogroup "${xray_tls_dir}/${t}" 2>/dev/null || true
+            install -m 600 "$src" "${xray_tls_dir}/${t}" 2>/dev/null || cp -f "$src" "${xray_tls_dir}/${t}"
+            chown root:root "${xray_tls_dir}/${t}" 2>/dev/null || true
+            chmod 600 "${xray_tls_dir}/${t}" 2>/dev/null || true
         fi
     done
     return 0

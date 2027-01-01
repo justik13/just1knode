@@ -494,10 +494,14 @@ update_node() {
 
     if [[ $download_ok -eq 1 ]]; then
         info "2/4. Распаковка и проверка целостности архива..."
-        local tar_entries
-        if ! tar_entries="$(tar -tzf "$tmp_tar" 2>/dev/null)" || [[ -z "$tar_entries" ]] || printf '%s\n' "$tar_entries" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|^\.\.$)'; then
+        local tar_entries tar_verbose
+        if ! tar_entries="$(tar -tzf "$tmp_tar" 2>/dev/null)" \
+            || [[ -z "$tar_entries" ]] \
+            || printf '%s\n' "$tar_entries" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|^\.\.$)' \
+            || ! tar_verbose="$(tar -tvzf "$tmp_tar" 2>/dev/null)" \
+            || printf '%s\n' "$tar_verbose" | grep -Eq '^[lhbcp]'; then
             rm -rf "$tmp_tar" "$tmp_dir"
-            error "Ошибка безопасности архива: обнаружены небезопасные пути (path traversal) или архив поврежден. Обновление прервано."
+            error "Ошибка безопасности архива: обнаружены небезопасные пути/ссылки (path traversal / symlink) или архив поврежден. Обновление прервано."
             return 1
         fi
         if ! tar -xzf "$tmp_tar" -C "$tmp_dir" --strip-components=1 --no-same-owner 2>/dev/null; then

@@ -97,10 +97,14 @@ deploy_xray_api_sources() {
             return 1
         fi
 
-        local tar_entries
-        if ! tar_entries="$(tar -tzf "$tmp_tar" 2>/dev/null)" || [[ -z "$tar_entries" ]] || printf '%s\n' "$tar_entries" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|^\.\.$)'; then
+        local tar_entries tar_verbose
+        if ! tar_entries="$(tar -tzf "$tmp_tar" 2>/dev/null)" \
+            || [[ -z "$tar_entries" ]] \
+            || printf '%s\n' "$tar_entries" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|^\.\.$)' \
+            || ! tar_verbose="$(tar -tvzf "$tmp_tar" 2>/dev/null)" \
+            || printf '%s\n' "$tar_verbose" | grep -Eq '^[lhbcp]'; then
             rm -rf "$tmp_tar" "$tmp_extracted"
-            warn "Архив репозитория для xray-api поврежден или содержит небезопасные пути."
+            warn "Архив репозитория для xray-api поврежден или содержит небезопасные пути/ссылки."
             return 1
         fi
         if ! tar -xzf "$tmp_tar" -C "$tmp_extracted" --strip-components=1 --no-same-owner 2>/dev/null; then
@@ -392,7 +396,9 @@ deploy_xray_api_service() {
         return 1
     fi
 
-    cat > "${XRAY_API_CONFIG_ENV}" <<EOF
+    (
+        umask 027
+        cat > "${XRAY_API_CONFIG_ENV}" <<EOF
 XRAY_API_KEY=${api_key}
 XRAY_GRPC_HOST=127.0.0.1
 XRAY_GRPC_PORT=10085
@@ -403,6 +409,7 @@ MODULE_ERRORS_PATH=${STATE_DIR}/module_errors.json
 EPOCH_FILE_PATH=${XRAY_API_LIB}/epoch.json
 STATE_FILE_PATH=${STATE_FILE}
 EOF
+    )
 
     chmod 640 "${XRAY_API_CONFIG_ENV}"
     chown root:xrayapi "${XRAY_API_CONFIG_ENV}" 2>/dev/null || true

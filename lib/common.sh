@@ -1101,6 +1101,30 @@ apply_antiabuse_protection() {
         _ensure_iptables_jump_first DOCKER-USER JUST1KNODE-ANTIABUSE
     fi
 
+    # IPv6 defense-in-depth (in case hypervisor rejects disable_ipv6=1)
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -N JUST1KNODE-ANTIABUSE 2>/dev/null || true
+        if ip6tables -F JUST1KNODE-ANTIABUSE 2>/dev/null; then
+            if ip6tables -m mark --help >/dev/null 2>&1; then
+                local _priv6_cidr
+                for _priv6_cidr in ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 fc00::/7 fe80::/10 ff00::/8; do
+                    ip6tables -A JUST1KNODE-ANTIABUSE -m mark --mark 255 -d "$_priv6_cidr" -j DROP 2>/dev/null || true
+                done
+            fi
+            ip6tables -A JUST1KNODE-ANTIABUSE -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null || true
+            ip6tables -A JUST1KNODE-ANTIABUSE -p tcp --dport 6881:6889 -j DROP 2>/dev/null || true
+            ip6tables -A JUST1KNODE-ANTIABUSE -p udp --dport 6881:6889 -j DROP 2>/dev/null || true
+            if ip6tables -C FORWARD -j JUST1KNODE-ANTIABUSE >/dev/null 2>&1; then
+                ip6tables -D FORWARD -j JUST1KNODE-ANTIABUSE 2>/dev/null || true
+            fi
+            ip6tables -I FORWARD 1 -j JUST1KNODE-ANTIABUSE 2>/dev/null || true
+            if ip6tables -C OUTPUT -j JUST1KNODE-ANTIABUSE >/dev/null 2>&1; then
+                ip6tables -D OUTPUT -j JUST1KNODE-ANTIABUSE 2>/dev/null || true
+            fi
+            ip6tables -I OUTPUT 1 -j JUST1KNODE-ANTIABUSE 2>/dev/null || true
+        fi
+    fi
+
     if check_antiabuse_rules; then
         if [[ -f /etc/ufw/after.init ]] && grep -Fq "# START JUST1KNODE ANTI-ABUSE HOOK" /etc/ufw/after.init 2>/dev/null; then
             sed -i '/# START JUST1KNODE ANTI-ABUSE HOOK/,/# END JUST1KNODE ANTI-ABUSE HOOK/d' /etc/ufw/after.init 2>/dev/null || true

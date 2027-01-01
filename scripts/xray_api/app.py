@@ -425,7 +425,7 @@ def get_all_managed_inbounds() -> List[str]:
     """Dynamically discover all configured Just1k user inbounds without mixing tunnel roles."""
     node_meta = get_node_state_metadata()
     node_role = str(node_meta.get("role") or "").strip().lower()
-    if node_role in ("eu_hub", "exit_node"):
+    if node_role != "ru_hub":
         return []
 
     discovered_tags: List[str] = []
@@ -1631,12 +1631,21 @@ app = FastAPI(
 )
 
 
+def _safe_compare_api_key(req_key: Optional[str], expected_key: Optional[str]) -> bool:
+    if not req_key or not expected_key:
+        return False
+    return secrets.compare_digest(
+        req_key.encode("utf-8", "surrogateescape"),
+        expected_key.encode("utf-8"),
+    )
+
+
 @app.middleware("http")
 async def track_bot_activity_middleware(request: Request, call_next):
     if request.url.path.startswith("/v1/"):
         expected_key = os.getenv("XRAY_API_KEY") or API_KEY
         req_key = request.headers.get("X-API-Key")
-        if expected_key and req_key and secrets.compare_digest(req_key, expected_key):
+        if _safe_compare_api_key(req_key, expected_key):
             try:
                 client_ip = request.client.host if request.client else ""
                 if client_ip in ("", "127.0.0.1", "::1"):
@@ -1734,7 +1743,7 @@ def verify_api_key(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Node API key is not configured",
         )
-    if not x_api_key or not secrets.compare_digest(x_api_key, expected_key):
+    if not _safe_compare_api_key(x_api_key, expected_key):
         _record_auth_failure(client_ip)
         logger.warning(
             "Unauthorized access attempt from %s with X-API-Key: %s",
@@ -2592,6 +2601,12 @@ def _batch_sync_clients_sync(
                     )
                     else "disabled"
                 )
+                item_idem_key = getattr(item, "idempotency_key", None)
+                if item_idem_key and item_idem_key in completed_idempotent_ops:
+                    cached_idem = _sync_client_cached_lookup_sync(item, clean_uuid, desired_state)
+                    if cached_idem is not None:
+                        succeeded.append(clean_uuid)
+                        continue
                 sync_res = _sync_client_unlocked_sync(
                     item,
                     clean_uuid,
