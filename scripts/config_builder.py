@@ -458,14 +458,35 @@ def build_ru_hub_nginx(
     preset_nginx_routes: list[tuple[str, str, dict[str, Any]]],
     xray_tls_dir: str,
     le_dir: str,
+    http2_dir_avail: bool = False,
 ) -> str:
     """Render Nginx HTTP server config for ru_hub XHTTP & /sub/ proxying."""
     c_file, k_file = _cert_pair(domain, xray_tls_dir, le_dir, domain)
+    h2_listen_8081 = (
+        "    listen 127.0.0.1:8081 proxy_protocol;\n    http2 on;\n"
+        if http2_dir_avail
+        else "    listen 127.0.0.1:8081 http2 proxy_protocol;\n"
+    )
+    h2_default_8081 = (
+        "    listen 127.0.0.1:8081 default_server proxy_protocol;\n    http2 on;\n"
+        if http2_dir_avail
+        else "    listen 127.0.0.1:8081 http2 default_server proxy_protocol;\n"
+    )
+    h2_listen_443 = (
+        "    listen 443 ssl;\n    http2 on;\n"
+        if http2_dir_avail
+        else "    listen 443 ssl http2;\n"
+    )
+    h2_default_443 = (
+        "    listen 443 ssl default_server;\n    http2 on;\n"
+        if http2_dir_avail
+        else "    listen 443 ssl http2 default_server;\n"
+    )
     listen_block = (
         "    listen 127.0.0.1:8080 proxy_protocol;\n"
         if has_vless_tls
-        else "    listen 443 ssl http2;\n"
-        f"    ssl_certificate {c_file};\n"
+        else h2_listen_443
+        + f"    ssl_certificate {c_file};\n"
         f"    ssl_certificate_key {k_file};\n"
         "    ssl_protocols TLSv1.2 TLSv1.3;\n"
         "    ssl_ciphers HIGH:!aNULL:!MD5;\n"
@@ -479,12 +500,19 @@ def build_ru_hub_nginx(
             "    access_log off;\n"
             "    return 444;\n"
             "}\n\n"
+            "server {\n"
+            + h2_default_8081
+            + "    server_name _;\n"
+            "    server_tokens off;\n"
+            "    access_log off;\n"
+            "    return 444;\n"
+            "}\n\n"
         )
     elif ssl_reject_avail:
         catchall_block = (
             "server {\n"
-            "    listen 443 ssl http2 default_server;\n"
-            "    server_name _;\n"
+            + h2_default_443
+            + "    server_name _;\n"
             "    server_tokens off;\n"
             "    access_log off;\n"
             "    ssl_reject_handshake on;\n"
@@ -493,8 +521,8 @@ def build_ru_hub_nginx(
     else:
         catchall_block = (
             "server {\n"
-            "    listen 443 ssl http2 default_server;\n"
-            "    server_name _;\n"
+            + h2_default_443
+            + "    server_name _;\n"
             "    server_tokens off;\n"
             "    access_log off;\n"
             f"    ssl_certificate {c_file};\n"
@@ -661,12 +689,8 @@ def build_ru_hub_nginx(
             f"    resolver {dns_list} valid=30s ipv6=off;\n"
             "    resolver_timeout 5s;\n"
         )
-    return (
-        geo_map_block
-        + catchall_block
-        + "server {\n"
-        + listen_block
-        + f"    server_name {srv_names};\n"
+    server_body = (
+        f"    server_name {srv_names};\n"
         + "    server_tokens off;\n"
         + resolver_block
         + "    client_max_body_size 0;\n"
@@ -682,9 +706,22 @@ def build_ru_hub_nginx(
         + "\n".join(loc_blocks) + "\n"
         + "    location / {\n"
         + "        access_log off;\n"
-        '        return 404 "Not Found\\n";\n'
-        "    }\n"
-        "}\n"
+        + "        return 404;\n"
+        + "    }\n"
+        + "}\n"
+    )
+    h2_server_block = (
+        "\nserver {\n" + h2_listen_8081 + server_body
+        if has_vless_tls
+        else ""
+    )
+    return (
+        geo_map_block
+        + catchall_block
+        + "server {\n"
+        + listen_block
+        + server_body
+        + h2_server_block
     )
 
 
@@ -705,6 +742,7 @@ def build_ru_hub_config(
     xray_tls_dir: str,
     le_dir: str,
     ssl_reject_avail: bool,
+    http2_dir_avail: bool = False,
 ) -> tuple[bool, bool, str]:
     """Build ru_hub Xray config (in-place) and return (nginx_needed, fallback80_needed, nginx_text)."""
     def mod_on(name: str) -> bool:
@@ -740,13 +778,17 @@ def build_ru_hub_config(
     direct_inbound = None
     if has_vless_tls:
         c_file, k_file = _cert_pair(domain, xray_tls_dir, le_dir, domain)
-        fb_dest = "127.0.0.1:8080" if has_xhttp else "127.0.0.1:80"
-        if not has_xhttp:
-            fallback80_needed = True
-
-        fb_obj: dict[str, Any] = {"dest": fb_dest}
         if has_xhttp:
-            fb_obj["xver"] = 1
+            fallbacks = [
+                {"alpn": "h2", "dest": "127.0.0.1:8081", "xver": 1},
+                {"dest": "127.0.0.1:8080", "xver": 1},
+            ]
+        else:
+            fallback80_needed = True
+            fallbacks = [
+                {"alpn": "h2", "dest": "127.0.0.1:81"},
+                {"dest": "127.0.0.1:80"},
+            ]
         direct_inbound = {
             "tag": "just1k-vless-direct",
             "listen": "0.0.0.0",
@@ -755,12 +797,20 @@ def build_ru_hub_config(
             "settings": {
                 "users": _active_clients_list(vless_clients, "xtls-rprx-vision", revoked_vless),
                 "decryption": "none",
-                "fallbacks": [fb_obj],
+                "fallbacks": fallbacks,
             },
             "streamSettings": {
                 "network": "tcp",
                 "security": "tls",
-                "tlsSettings": _build_tls_settings(domain, xray_tls_dir, le_dir, c_file, k_file, domain),
+                "tlsSettings": _build_tls_settings(
+                    domain,
+                    xray_tls_dir,
+                    le_dir,
+                    c_file,
+                    k_file,
+                    domain,
+                    alpn=["h2", "http/1.1"],
+                ),
             },
             "sniffing": {"enabled": True, "destOverride": ["tls", "http", "quic"], "routeOnly": True},
         }
@@ -1120,6 +1170,7 @@ def build_ru_hub_config(
             preset_nginx_routes=preset_nginx_routes,
             xray_tls_dir=xray_tls_dir,
             le_dir=le_dir,
+            http2_dir_avail=http2_dir_avail,
         )
     return has_xhttp, fallback80_needed, nginx_text
 
@@ -1404,6 +1455,7 @@ def main() -> None:
     ) = sys.argv[1:12]
 
     ssl_reject_avail = ssl_reject_avail_str == "true"
+    http2_dir_avail = len(sys.argv) >= 13 and sys.argv[12] == "true"
     broken_modules = {x.strip() for x in broken_csv.split(",") if x.strip()}
 
     try:
@@ -1507,6 +1559,7 @@ def main() -> None:
             xray_tls_dir=xray_tls_dir,
             le_dir=le_dir,
             ssl_reject_avail=ssl_reject_avail,
+            http2_dir_avail=http2_dir_avail,
         )
         if nginx_needed and out_nginx_path:
             with open(out_nginx_path, "w", encoding="utf-8") as nfp:
