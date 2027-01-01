@@ -1069,14 +1069,15 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
             if tag not in configured_tags:
                 continue
             exit_key = _clean_bridge_code(item.get("location_code") or item.get("code"), code)
+            direction = str(item.get("direction") or "forward").strip().lower()
             conn_spec = (
                 tag,
-                str(item.get("port") or 443).strip(),
-                str(item.get("transport") or "vision").strip().lower(),
-                str(item.get("xhttp_path") or item.get("path") or "").strip(),
-                str(item.get("fp") or item.get("bridge_fp") or "").strip().lower(),
+                "443" if direction == "reverse" else str(item.get("port") or 443).strip(),
+                "vision" if direction == "reverse" else str(item.get("transport") or "vision").strip().lower(),
+                "" if direction == "reverse" else str(item.get("xhttp_path") or item.get("path") or "").strip(),
+                "" if direction == "reverse" else _parse_bridge_fp(item.get("fp") or item.get("bridge_fp")),
                 str(item.get("uuid") or "").strip().lower(),
-                str(item.get("direction") or "forward").strip().lower(),
+                direction,
             )
             entry = targets_by_ip.get(ip)
             if entry is None:
@@ -2093,13 +2094,14 @@ def _collect_bridge_sigs_by_ip(links: Dict[str, Any]) -> Dict[str, frozenset[tup
             port = "443" if direction == "reverse" else str(item.get("port") or 443).strip()
             transport = "vision" if direction == "reverse" else str(item.get("transport") or "vision").strip().lower()
             xhttp_path = "" if direction == "reverse" else str(item.get("xhttp_path") or item.get("path") or "").strip()
+            fp = "" if direction == "reverse" else _parse_bridge_fp(item.get("fp") or item.get("bridge_fp"))
             sig = (
                 direction,
                 port,
                 str(item.get("sni") or "").strip().lower(),
                 transport,
                 xhttp_path,
-                str(item.get("fp") or item.get("bridge_fp") or "").strip().lower(),
+                fp,
                 str(item.get("uuid") or "").strip().lower(),
             )
             grouped.setdefault(ip, set()).add(sig)
