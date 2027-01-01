@@ -384,7 +384,8 @@ harden_node_permissions() {
         if [[ $has_xrayapi -eq 1 ]]; then
             chown -h root:xrayapi "${state_dir}" "${api_state_dir}" 2>/dev/null || true
         fi
-        chmod 750 "${state_dir}" 2>/dev/null || true
+        chmod 0750 "${state_dir}" 2>/dev/null || true
+        chmod g-s "${state_dir}" 2>/dev/null || true
         chmod 2770 "${api_state_dir}" 2>/dev/null || true
         local _f _m _pair
         for _pair in \
