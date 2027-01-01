@@ -1833,15 +1833,17 @@ def _build_node_status_payload(
     load_info = system_load_info if system_load_info is not None else _get_system_load_info(disk_usage_info)
 
     domain_str = str(node_meta.get("domain") or "")
+    role_str = str(node_meta.get("role") or "")
+    is_eu_hub = role_str == "eu_hub"
     payload: Dict[str, Any] = {
         "status": "ok" if is_running else "error",
-        "role": str(node_meta.get("role") or ""),
+        "role": role_str,
         "country_code": str(node_meta.get("country_code") or ""),
         "domain": domain_str,
-        "relay_port": _parse_relay_port(node_meta.get("relay_port")),
-        "bridge_transport": _parse_bridge_transport(node_meta.get("bridge_transport")),
-        "bridge_xhttp_path": _parse_bridge_xhttp_path(node_meta.get("bridge_xhttp_path")),
-        "bridge_fp": _parse_bridge_fp(node_meta.get("bridge_fp")),
+        "relay_port": _parse_relay_port(node_meta.get("relay_port")) if is_eu_hub else 443,
+        "bridge_transport": _parse_bridge_transport(node_meta.get("bridge_transport")) if is_eu_hub else "vision",
+        "bridge_xhttp_path": _parse_bridge_xhttp_path(node_meta.get("bridge_xhttp_path")) if is_eu_hub else "",
+        "bridge_fp": _parse_bridge_fp(node_meta.get("bridge_fp")) if is_eu_hub else "hellochrome_155",
         "cdn_domain": get_cdn_domain(),
         "cdn_domains": get_cdn_domains(),
         "sub_path_prefix": get_sub_path_prefix(),
