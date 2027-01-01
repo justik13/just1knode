@@ -190,6 +190,8 @@ class ClientStore:
             return False
         if svc_name == "white_internet" and cleaned.endswith(":std"):
             return False
+        if cleaned.lower().endswith(":revbridge"):
+            return False
         return not (svc_name == "vless" and cleaned.endswith(":wi"))
 
     @classmethod

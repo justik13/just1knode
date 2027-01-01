@@ -9,6 +9,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import threading
 import time
 import uuid as uuid_lib
@@ -78,22 +79,31 @@ API_KEY = os.getenv("XRAY_API_KEY", "")
 GRPC_HOST = os.getenv("XRAY_GRPC_HOST", "127.0.0.1")
 GRPC_PORT = int(os.getenv("XRAY_GRPC_PORT", "10085"))
 XRAY_CONFIG_PATH = Path(os.getenv("XRAY_CONFIG_PATH", "/usr/local/etc/xray/config.json"))
-CLIENTS_FILE_PATH = Path(os.getenv("CLIENTS_FILE_PATH", "/etc/just1knode/clients.json"))
+CLIENTS_FILE_PATH = Path(os.getenv("CLIENTS_FILE_PATH", "/etc/just1knode/api/clients.json"))
 STATE_FILE_PATH = Path(os.getenv("STATE_FILE_PATH", "/etc/just1knode/state.json"))
+
+
+def _api_state_dir() -> Path:
+    env_p = os.getenv("API_STATE_DIR")
+    if env_p:
+        return Path(env_p)
+    if os.getenv("CLIENTS_FILE_PATH"):
+        return CLIENTS_FILE_PATH.parent
+    return STATE_FILE_PATH.parent
 
 
 def _links_file_path() -> Path:
     env_p = os.getenv("LINKS_FILE_PATH")
     if env_p:
         return Path(env_p)
-    return STATE_FILE_PATH.parent / "links.json"
+    return _api_state_dir() / "links.json"
 
 
 def _apply_pending_path() -> Path:
     env_p = os.getenv("APPLY_PENDING_PATH")
     if env_p:
         return Path(env_p)
-    return STATE_FILE_PATH.parent / ".apply_pending"
+    return _api_state_dir() / ".apply_pending"
 
 
 APPLY_RUNNING_STALE_SEC = 150
@@ -118,15 +128,11 @@ def _is_apply_in_progress() -> bool:
         time.time() - st_mtime > APPLY_RUNNING_STALE_SEC
     ):
         logger.warning(
-            "Stale .apply_running detected at %s (mtime=%.0f, boot_time=%s); clearing",
+            "Stale .apply_running detected at %s (mtime=%.0f, boot_time=%s); ignoring",
             running_path,
             st_mtime,
             f"{boot_time:.0f}" if boot_time is not None else "unknown",
         )
-        try:
-            running_path.unlink(missing_ok=True)
-        except Exception as exc:
-            logger.debug("Could not unlink stale %s: %s", running_path, exc)
         return False
     return True
 
@@ -181,16 +187,17 @@ def _record_bot_activity(bot_ip: Optional[str] = None) -> None:
     global _last_bot_status_ts, _last_bot_status_ip
     now = time.time()
     clean_ip = (bot_ip or "").strip()
+    api_dir = _api_state_dir()
+    status_path = api_dir / "bot_status.json"
     if (
         (now - _last_bot_status_ts) < BOT_STATUS_WRITE_INTERVAL
         and clean_ip == _last_bot_status_ip
-        and (STATE_FILE_PATH.parent / "bot_status.json").exists()
+        and status_path.exists()
     ):
         return
-    if not STATE_FILE_PATH.parent.exists():
+    if not api_dir.exists():
         return
-    status_path = STATE_FILE_PATH.parent / "bot_status.json"
-    tmp_path = STATE_FILE_PATH.parent / f"bot_status.{uuid_lib.uuid4().hex[:8]}.tmp"
+    tmp_path = api_dir / f"bot_status.{uuid_lib.uuid4().hex[:8]}.tmp"
     payload = {
         "connected": True,
         "last_seen_at": int(now),
@@ -212,7 +219,7 @@ def _record_bot_activity(bot_ip: Optional[str] = None) -> None:
 
 def get_bot_status() -> Dict[str, Any]:
     """Read persisted bot heartbeat status safely without raising."""
-    status_path = STATE_FILE_PATH.parent / "bot_status.json"
+    status_path = _api_state_dir() / "bot_status.json"
     if status_path.exists():
         try:
             data = json.loads(status_path.read_text(encoding="utf-8"))
@@ -425,7 +432,7 @@ def get_all_managed_inbounds() -> List[str]:
     """Dynamically discover all configured Just1k user inbounds without mixing tunnel roles."""
     node_meta = get_node_state_metadata()
     node_role = str(node_meta.get("role") or "").strip().lower()
-    if node_role in ("eu_hub", "exit_node"):
+    if node_role != "ru_hub":
         return []
 
     discovered_tags: List[str] = []
@@ -1631,12 +1638,21 @@ app = FastAPI(
 )
 
 
+def _safe_compare_api_key(req_key: Optional[str], expected_key: Optional[str]) -> bool:
+    if not req_key or not expected_key:
+        return False
+    return secrets.compare_digest(
+        req_key.encode("utf-8", "surrogateescape"),
+        expected_key.encode("utf-8"),
+    )
+
+
 @app.middleware("http")
 async def track_bot_activity_middleware(request: Request, call_next):
     if request.url.path.startswith("/v1/"):
         expected_key = os.getenv("XRAY_API_KEY") or API_KEY
         req_key = request.headers.get("X-API-Key")
-        if expected_key and req_key and secrets.compare_digest(req_key, expected_key):
+        if _safe_compare_api_key(req_key, expected_key):
             try:
                 client_ip = request.client.host if request.client else ""
                 if client_ip in ("", "127.0.0.1", "::1"):
@@ -1734,7 +1750,7 @@ def verify_api_key(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Node API key is not configured",
         )
-    if not x_api_key or not secrets.compare_digest(x_api_key, expected_key):
+    if not _safe_compare_api_key(x_api_key, expected_key):
         _record_auth_failure(client_ip)
         logger.warning(
             "Unauthorized access attempt from %s with X-API-Key: %s",
@@ -1749,10 +1765,23 @@ def verify_api_key(
 
 
 def get_node_state_metadata() -> Dict[str, Any]:
-    """Load node state.json metadata safely without locking."""
+    """Load node state.json metadata safely without locking or following symlinks."""
     if STATE_FILE_PATH.exists():
         try:
-            with open(STATE_FILE_PATH, "r", encoding="utf-8") as f:
+            open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(STATE_FILE_PATH, open_flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.close(fd)
+                    return {}
+            except Exception:
+                os.close(fd)
+                raise
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
                     return data
@@ -2545,6 +2574,7 @@ def _batch_sync_clients_sync(
     failed: Dict[str, str] = {}
     pending_mutations: List[tuple[str, bool, Optional[int], Optional[str], str, Dict[str, str]]] = []
     pending_idempotency: List[tuple[str, Dict[str, Any]]] = []
+    seen_batch_idem: Dict[str, tuple[str, str, str, Optional[int]]] = {}
     try:
         preloaded_entries = client_store.load_client_entries()
     except Exception as exc:
@@ -2592,6 +2622,23 @@ def _batch_sync_clients_sync(
                     )
                     else "disabled"
                 )
+                eff_svc = resolve_effective_service(item.service)
+                item_idem_key = getattr(item, "idempotency_key", None)
+                idem_sig = (clean_uuid, desired_state, eff_svc, item.version)
+                if item_idem_key:
+                    prev_batch = seen_batch_idem.get(item_idem_key)
+                    if prev_batch is not None:
+                        if prev_batch != idem_sig:
+                            failed[clean_uuid] = f"Idempotency key '{item_idem_key}' reused within batch with different parameters"
+                        else:
+                            succeeded.append(clean_uuid)
+                        continue
+                    if item_idem_key in completed_idempotent_ops:
+                        cached_idem = _sync_client_cached_lookup_sync(item, clean_uuid, desired_state)
+                        if cached_idem is not None:
+                            seen_batch_idem[item_idem_key] = idem_sig
+                            succeeded.append(clean_uuid)
+                            continue
                 sync_res = _sync_client_unlocked_sync(
                     item,
                     clean_uuid,
@@ -2599,7 +2646,6 @@ def _batch_sync_clients_sync(
                     persist_to_store=False,
                     preloaded_entries=working_entries,
                 )
-                eff_svc = resolve_effective_service(item.service)
                 if isinstance(sync_res, dict) and sync_res.get("result") == "already_newer":
                     node_state = sync_res.get("state")
                     node_all_verified = bool(sync_res.get("all_inbounds_verified", True))
@@ -2613,10 +2659,13 @@ def _batch_sync_clients_sync(
                             f"version={sync_res.get('version')}"
                         )
                     else:
+                        if item_idem_key:
+                            seen_batch_idem[item_idem_key] = idem_sig
                         succeeded.append(clean_uuid)
                 elif isinstance(sync_res, dict) and sync_res.get("idempotent") is True:
-                    if getattr(item, "idempotency_key", None):
-                        pending_idempotency.append((item.idempotency_key, sync_res))
+                    if item_idem_key:
+                        seen_batch_idem[item_idem_key] = idem_sig
+                        pending_idempotency.append((item_idem_key, sync_res))
                     succeeded.append(clean_uuid)
                 else:
                     init_states = (
@@ -2642,8 +2691,10 @@ def _batch_sync_clients_sync(
                             init_states if isinstance(init_states, dict) else {},
                         )
                     )
-                    if getattr(item, "idempotency_key", None) and isinstance(sync_res, dict):
-                        pending_idempotency.append((item.idempotency_key, sync_res))
+                    if item_idem_key:
+                        seen_batch_idem[item_idem_key] = idem_sig
+                        if isinstance(sync_res, dict):
+                            pending_idempotency.append((item_idem_key, sync_res))
                     succeeded.append(clean_uuid)
             except HTTPException as exc:
                 failed[clean_uuid or str(item.uuid)] = str(exc.detail)

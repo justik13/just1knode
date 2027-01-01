@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from validators import (
     validate_fqdn_strict as _validate_fqdn_strict,
     validate_ipv4_strict as _validate_ipv4_strict,
+    validate_route_user_strict as _validate_route_user_strict,
     validate_secret_path_strict,
     validate_uuid_strict as _validate_uuid_strict,
 )
@@ -22,7 +23,7 @@ class ClientSyncRequest(BaseModel):
     email: Optional[str] = Field(None, description="Optional client email/identifier")
     expected_node_epoch: Optional[str] = Field(None, description="Optional node epoch fencing")
     idempotency_key: Optional[str] = Field(
-        None, description="Optional idempotency key for durable retry"
+        None, max_length=256, description="Optional idempotency key for durable retry"
     )
     service: Optional[Literal["vless", "white_internet", "wl"]] = Field(
         None, description="Optional service filter: 'vless' or 'white_internet'"
@@ -38,6 +39,8 @@ class ClientSyncRequest(BaseModel):
             return None
         if ">>>" in cleaned:
             raise ValueError("Email must not contain '>>>' delimiter sequence")
+        if cleaned.lower().endswith(":revbridge"):
+            raise ValueError("Email must not use reserved ':revbridge' suffix")
         if any(c.isspace() or ord(c) < 32 or ord(c) > 126 for c in cleaned):
             raise ValueError("Email contains invalid whitespace or non-printable ASCII characters")
         if len(cleaned) > 254:
@@ -66,7 +69,9 @@ class ClientSyncRequest(BaseModel):
                 values["desired_state"] = s
                 values["state"] = s
             elif is_act is not None:
-                resolved = "active" if bool(is_act) else "disabled"
+                if not isinstance(is_act, bool):
+                    raise ValueError("is_active must be a boolean")
+                resolved = "active" if is_act else "disabled"
                 values["desired_state"] = resolved
                 values["state"] = resolved
             else:
@@ -103,7 +108,7 @@ class BridgeSpec(BaseModel):
     sni: str
     uuid: str
     is_default: bool = False
-    route_user: Optional[str] = None
+    route_user: Optional[str] = Field(default=None, max_length=128)
     transport: Optional[Literal["vision", "xhttp"]] = None
     xhttp_path: Optional[str] = Field(default=None, max_length=128)
     fp: Optional[Literal["hellochrome_155", "chrome", "firefox"]] = None
@@ -115,6 +120,8 @@ class BridgeSpec(BaseModel):
         self.sni = _validate_fqdn_strict(self.sni)
         self.uuid = _validate_uuid_strict(self.uuid)
         self.code = self.code.strip().lower()
+        if self.route_user is not None:
+            self.route_user = _validate_route_user_strict(self.route_user) if self.route_user.strip() else None
         if self.location_code is not None:
             self.location_code = self.location_code.strip().lower() or None
         if self.xhttp_path is not None:
@@ -158,7 +165,7 @@ class IncomingHubSpec(BaseModel):
     code: Optional[str] = Field(default=None, max_length=48)
     ip: Optional[str] = None
     uuid: Optional[str] = None
-    route_user: Optional[str] = None
+    route_user: Optional[str] = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
     def validate_incoming(self) -> "IncomingHubSpec":
@@ -166,6 +173,8 @@ class IncomingHubSpec(BaseModel):
             self.ip = _validate_ipv4_strict(self.ip)
         if self.uuid is not None and self.uuid.strip():
             self.uuid = _validate_uuid_strict(self.uuid)
+        if self.route_user is not None:
+            self.route_user = _validate_route_user_strict(self.route_user) if self.route_user.strip() else None
         return self
 
 
@@ -180,6 +189,7 @@ class HubRouteSpec(BaseModel):
     def validate_hub_route(self) -> "HubRouteSpec":
         if self.ingress_uuid is not None and self.ingress_uuid.strip():
             self.ingress_uuid = _validate_uuid_strict(self.ingress_uuid)
+        self.route_user = _validate_route_user_strict(self.route_user)
         self.exit_code = self.exit_code.strip().lower()
         return self
 

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import uuid as uuid_lib
 from pathlib import Path
@@ -22,6 +23,7 @@ from validators import (  # noqa: E402
     is_valid_fqdn,
     is_valid_ipv4,
     is_valid_nginx_path,
+    is_valid_route_user,
     is_valid_secret_base_path,
     is_valid_uuid,
     normalize_bridge_direction,
@@ -73,7 +75,20 @@ def load_json(path: str, default: Any, fail_closed: bool = False) -> Any:
             fd = os.open(lock_file, flags, 0o600)
             lock_fd = os.fdopen(fd, "a", encoding="utf-8")
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_SH)
-        with open(path, "r", encoding="utf-8", errors="replace") as fp:
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        data_fd = os.open(path, open_flags)
+        try:
+            st = os.fstat(data_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing to read non-regular file: {path}")
+        except Exception:
+            os.close(data_fd)
+            raise
+        with os.fdopen(data_fd, "r", encoding="utf-8", errors="replace") as fp:
             return json.load(fp)
     except Exception as exc:
         if fail_closed:
@@ -174,6 +189,7 @@ def _load_service_clients(clients_db: Any) -> tuple[dict[str, dict], dict[str, d
                     cand_v_str
                     and (":" in cand_v_str or "@" in cand_v_str)
                     and not cand_v_str.endswith(":wi")
+                    and not cand_v_str.lower().endswith(":revbridge")
                 ):
                     email_val = cand_v_str
                 else:
@@ -190,6 +206,7 @@ def _load_service_clients(clients_db: Any) -> tuple[dict[str, dict], dict[str, d
                     cand_w_str
                     and (":" in cand_w_str or "@" in cand_w_str)
                     and not cand_w_str.endswith(":std")
+                    and not cand_w_str.lower().endswith(":revbridge")
                 ):
                     w_email_val = cand_w_str
                 else:
@@ -219,7 +236,7 @@ def _active_clients_list(primary_map: dict[str, dict], flow_val: str | None = No
 
 def _cert_pair(domain: str, xray_tls_dir: str, le_dir: str, target_dom: str | None = None) -> tuple[str, str]:
     t_dom = (target_dom or domain or "").strip().lower().lstrip("*.")
-    if t_dom:
+    if t_dom and is_valid_fqdn(t_dom):
         le_pem = os.path.join(le_dir, "live", t_dom, "fullchain.pem")
         le_key = os.path.join(le_dir, "live", t_dom, "privkey.pem")
         if os.path.exists(le_pem) and os.path.exists(le_key):
@@ -389,9 +406,13 @@ def _antiabuse_rules() -> list[dict[str, Any]]:
                 "203.0.113.0/24",
                 "224.0.0.0/4",
                 "240.0.0.0/4",
+                "::/128",
                 "::1/128",
+                "::ffff:0:0/96",
+                "64:ff9b::/96",
                 "fc00::/7",
                 "fe80::/10",
+                "ff00::/8",
             ],
             "outboundTag": "just1k-wl-block",
         },
@@ -489,7 +510,7 @@ def build_ru_hub_nginx(
         + f"    ssl_certificate {c_file};\n"
         f"    ssl_certificate_key {k_file};\n"
         "    ssl_protocols TLSv1.2 TLSv1.3;\n"
-        "    ssl_ciphers HIGH:!aNULL:!MD5;\n"
+        "    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;\n"
     )
     if has_vless_tls:
         catchall_block = (
@@ -580,7 +601,7 @@ def build_ru_hub_nginx(
                 + "\n".join(yandex_geo_entries) + "\n"
                 "}\n\n"
                 "map $http_x_forwarded_for_y $just1k_yff_ip {\n"
-                '    "~(?:,|\\s|^)([0-9]{1,3}(?:\\.[0-9]{1,3}){3}|(?=[0-9a-fA-F:.]{0,44}:)[0-9a-fA-F:.]{2,45})\\s*$" $1;\n'
+                '    "~(?:,|\\s|^)((?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|(?=[0-9a-fA-F:.]{0,44}:)[0-9a-fA-F:.]{2,45})\\s*$" $1;\n'
                 '    default "";\n'
                 "}\n\n"
                 'map "${just1k_is_trusted_cdn_peer}:${just1k_is_yandex_cdn_peer}:${just1k_yff_ip}" $just1k_sub_client_ip {\n'
@@ -612,11 +633,24 @@ def build_ru_hub_nginx(
             clean_p = loc_prefix.rstrip("/") or "/sub"
             return (
                 f"    location ^~ {clean_p}/ {{\n"
+                + r'        if ($request_uri ~* "(%2e|%2f|%5c|%252e|%252f|%255c|%00|\\\\|\.\.)") {' + "\n"
+                + "            return 400;\n"
+                "        }\n"
+                '        if ($request_method !~ "^(GET|HEAD|POST)$") {\n'
+                "            return 405;\n"
+                "        }\n"
+                "        client_max_body_size 64k;\n"
                 f'        set $just1k_bot_upstream "https://{bot_domain}";\n'
                 "        proxy_pass $just1k_bot_upstream$request_uri;\n"
                 "        proxy_http_version 1.1;\n"
                 "        proxy_ssl_server_name on;\n"
                 f"        proxy_ssl_name {bot_domain};\n"
+                "        proxy_ssl_verify on;\n"
+                "        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;\n"
+                "        proxy_ssl_verify_depth 5;\n"
+                "        proxy_connect_timeout 5s;\n"
+                "        proxy_read_timeout 15s;\n"
+                "        proxy_send_timeout 15s;\n"
                 f"        proxy_set_header Host {bot_domain};\n"
                 "        proxy_set_header X-Real-IP $just1k_sub_client_ip;\n"
                 "        proxy_set_header X-Forwarded-For $just1k_sub_xff;\n"
@@ -681,7 +715,11 @@ def build_ru_hub_nginx(
         m_cfg = modules.get(ck, {})
         if isinstance(m_cfg, dict):
             cdn_doms.append(str(m_cfg.get("cdn_domain") or m_cfg.get("domain") or "").strip())
-    srv_names = " ".join([x for x in dict.fromkeys([domain] + cdn_doms) if x and x != "-"]) or (domain or "localhost")
+    safe_srv_names = [
+        x for x in dict.fromkeys([domain] + cdn_doms)
+        if x and x != "-" and is_valid_fqdn(x)
+    ]
+    srv_names = " ".join(safe_srv_names) or "localhost"
     resolver_block = ""
     if bot_domain:
         dns_list = " ".join(resolve_nginx_dns_servers(role="ru_hub"))
@@ -1214,7 +1252,10 @@ def build_eu_hub_config(
             uid = str(item["ingress_uuid"]).strip()
             if not is_valid_uuid(uid):
                 continue
-            em = str(item.get("route_user") or f"ingress-{clean_code(item.get('code'), 'rt')}@just1k")
+            raw_ru = str(item.get("route_user") or "").strip()
+            if raw_ru and not is_valid_route_user(raw_ru):
+                continue
+            em = raw_ru or f"ingress-{clean_code(item.get('code'), 'rt')}@just1k"
             if uid not in in_clients_map or item.get("route_user"):
                 client_entry: dict[str, Any] = {"id": uid, "email": em}
                 if bridge_transport != "xhttp":
@@ -1294,15 +1335,18 @@ def build_eu_hub_config(
         exit_by_code.setdefault(p_code, ob_tag)
         if not primary_exit_tag or p.get("is_default"):
             primary_exit_tag = ob_tag
-        if p.get("route_user"):
+        if p.get("route_user") and is_valid_route_user(str(p["route_user"]).strip()):
             route_rules.append({
                 "type": "field",
-                "user": [str(p["route_user"])],
+                "user": [str(p["route_user"]).strip()],
                 "outboundTag": ob_tag,
             })
 
     for rt in (links.get("routes") or []):
         if not isinstance(rt, dict) or not rt.get("route_user"):
+            continue
+        safe_rt_user = str(rt["route_user"]).strip()
+        if not is_valid_route_user(safe_rt_user):
             continue
         target_tag = None
         if rt.get("exit_id") and str(rt["exit_id"]).strip() in exit_by_id:
@@ -1314,7 +1358,7 @@ def build_eu_hub_config(
         if target_tag and target_tag in seen_exits:
             route_rules.append({
                 "type": "field",
-                "user": [str(rt["route_user"])],
+                "user": [safe_rt_user],
                 "outboundTag": target_tag,
             })
 

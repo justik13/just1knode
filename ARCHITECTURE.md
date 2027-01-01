@@ -19,7 +19,7 @@
 - **Systemd-юниты на боевом узле:**
   - `xray.service` (`modules/xray/core.sh`) — `User=root`, `CAP_NET_ADMIN CAP_NET_BIND_SERVICE`, повышенный `LimitNOFILE`.
   - `xray-api.service` (`scripts/xray_api/xray-api.service`, деплой в `modules/xray/api.sh`) — `User=xrayapi`, `UMask=0007`, `uvicorn app:app --host 127.0.0.1 --port 5001 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1`, `ProtectSystem=strict`, `NoNewPrivileges=true`.
-  - `just1knode-apply.path` + `just1knode-apply.service` (`scripts/systemd/`) — root-триггер на появление `/etc/just1knode/.apply_pending`, запускает `oneshot` `/usr/local/bin/just1knode apply-pending`.
+  - `just1knode-apply.path` + `just1knode-apply.service` (`scripts/systemd/`) — root-триггер на появление `/etc/just1knode/api/.apply_pending`, запускает `oneshot` `/usr/local/bin/just1knode apply-pending`.
   - `just1knode-geodata.timer` + `.service` (`modules/xray/core.sh`) — еженедельно (только для `ru_hub`) запускает `just1knode update geodata --quiet`.
   - `just1knode-antiabuse.service` (`lib/common.sh`) — `oneshot` при загрузке ОС, восстанавливает цепочку `JUST1KNODE-ANTIABUSE`.
   - `nginx.service.d/limits.conf` (`lib/common.sh`) — drop-in с повышенным `LimitNOFILE`.
@@ -88,13 +88,15 @@
 **Пути на диске:**
 - Установка CLI: `/opt/just1knode` (включая маркер `/opt/just1knode/COMMIT`), симлинк `/usr/local/bin/just1knode`.
 - Агент API: `/opt/xray-api` (исходники + `venv`), `/etc/xray-api/config.env` (`640 root:xrayapi`), `/var/lib/xray-api/epoch.json` и `epoch.lock` (`xrayapi:xrayapi`).
-- Состояние `/etc/just1knode` (SGID `2770 root:xrayapi`):
-  - `state.json` (`640`, read-only для `xrayapi`) + `.lock` — роль, домен, `api_key`, `api_url`, `bot_ip`, `country_code`, `tunnel_uuid`, `relay_port`, `bridge_transport`, `bridge_xhttp_path`, `bridge_fp`, `secret_base_path`, `bot_domain`, `sub_path_prefix`, `cdn_domain`, `abuse_protection`, `repo_ref`, `modules`, локальные whitelist IP.
-  - `clients.json` (`660`) + `.lock` — локальный crash-recovery кэш клиентов (`clients.<uuid>.service_states`, `service_emails`, `tombstone`).
-  - `links.json` (`660`) + `.lock` — связи топологии от админки бота.
-  - `idempotency.db` (+ WAL, `660`) — SQLite-кэш идемпотентных операций.
-  - `.apply_pending` (`660`), `.apply_running` (`644`), `last_apply.json` (`644`), `.applied_xray_hash` (`644`).
-  - `bot_status.json` (`640`), `module_errors.json` (`640`).
+- Состояние `/etc/just1knode` (`0750 root:xrayapi`, запись только от `root`) и подкаталог API `/etc/just1knode/api` (SGID `2770 root:xrayapi`, `ReadWritePaths=/etc/just1knode/api /var/lib/xray-api`):
+  - В `/etc/just1knode/` (root-only write):
+    - `state.json` (`640`, read-only для `xrayapi`) + `.lock` — роль, домен, `api_key`, `api_url`, `bot_ip`, `country_code`, `tunnel_uuid`, `relay_port`, `bridge_transport`, `bridge_xhttp_path`, `bridge_fp`, `secret_base_path`, `bot_domain`, `sub_path_prefix`, `cdn_domain`, `abuse_protection`, `repo_ref`, `modules`, локальные whitelist IP.
+    - `.apply_running` (`644`), `last_apply.json` (`644`), `.applied_xray_hash` (`644`), `module_errors.json` (`640`).
+  - В `/etc/just1knode/api/` (записывается `xrayapi`):
+    - `clients.json` (`660`) + `.lock` — локальный crash-recovery кэш клиентов (`clients.<uuid>.service_states`, `service_emails`, `tombstone`).
+    - `links.json` (`660`) + `.lock` — связи топологии от админки бота.
+    - `idempotency.db` (+ WAL, `660`) — SQLite-кэш идемпотентных операций.
+    - `.apply_pending` (`660`), `bot_status.json` (`640`).
 - Xray: `/usr/local/bin/xray`, `/usr/local/etc/xray/config.json` (`640 root:xrayapi`), `/usr/local/etc/xray/tls/`, `/usr/local/share/xray/{geoip.dat,geosite.dat}`.
 - Nginx и SSL: `/etc/nginx/sites-{available,enabled}/{just1k-vless-api,just1k-ru-hub,just1k-fallback80}.conf`, `/etc/nginx/conf.d/just1k-xhttp-upstreams.conf`, `/etc/nginx/fallback_ssl/`, `/etc/letsencrypt/live/<domain>/`, `/etc/letsencrypt/renewal-hooks/{pre,post,deploy}/`.
 - Система и бэкапы: `/etc/sysctl.d/99-disable-ipv6.conf`, `/etc/modules-load.d/just1knode.conf`, `/etc/ufw/sysctl.conf`, `/var/backups/just1knode/`, `/run/lock/just1knode/just1knode.lock`, флаги `/run/just1knode_*`.
@@ -106,13 +108,13 @@
 - Зондирование мостов с `ru_hub` через локальный SOCKS5 (`BRIDGE_PROBE_URLS`) и Xray `observatory` (`probeURL`, `generate_204`) для health-проверки и `fallbackTag` при балансировке `roundRobin`.
 
 **Критичные переменные окружения (имена из кода):**
-- `xray-api` (`/etc/xray-api/config.env`, `scripts/xray_api/*`): `XRAY_API_KEY`, `XRAY_GRPC_HOST`, `XRAY_GRPC_PORT`, `XRAY_CONFIG_PATH`, `CLIENTS_FILE_PATH`, `STATE_FILE_PATH`, `LINKS_FILE_PATH`, `APPLY_PENDING_PATH`, `MODULE_ERRORS_PATH`, `EPOCH_FILE_PATH`, `EPOCH_LOCK_PATH`, `IDEMPOTENCY_DB_PATH`, `WHITE_INTERNET_CDN_DOMAIN`, `WHITE_INTERNET_PATH`, `WHITE_INTERNET_SUB_PATH_PREFIX`, `XRAY_INBOUND_TAGS`, `SSL_CERT_PATH`, `XRAY_TLS_DIR`, `LETSENCRYPT_DIR`, `BRIDGE_PROBE_INTERVAL`, `BRIDGE_PROBE_TIMEOUT`, `BRIDGE_PROBE_MIN_BYTES`, `BRIDGE_PROBE_URLS`.
+- `xray-api` (`/etc/xray-api/config.env`, `scripts/xray_api/*`): `XRAY_API_KEY`, `XRAY_GRPC_HOST`, `XRAY_GRPC_PORT`, `XRAY_CONFIG_PATH`, `API_STATE_DIR`, `CLIENTS_FILE_PATH`, `STATE_FILE_PATH`, `LINKS_FILE_PATH`, `APPLY_PENDING_PATH`, `MODULE_ERRORS_PATH`, `EPOCH_FILE_PATH`, `EPOCH_LOCK_PATH`, `IDEMPOTENCY_DB_PATH`, `WHITE_INTERNET_CDN_DOMAIN`, `WHITE_INTERNET_PATH`, `WHITE_INTERNET_SUB_PATH_PREFIX`, `XRAY_INBOUND_TAGS`, `SSL_CERT_PATH`, `XRAY_TLS_DIR`, `LETSENCRYPT_DIR`, `BRIDGE_PROBE_INTERVAL`, `BRIDGE_PROBE_TIMEOUT`, `BRIDGE_PROBE_MIN_BYTES`, `BRIDGE_PROBE_URLS`.
 - CLI / bootstrap (`just1knode.sh`, `modules/*`, `lib/*`): `JUST1KNODE_REPO_URL`, `JUST1KNODE_REF`, `JUST1KNODE_ROLE`, `JUST1KNODE_DOMAIN`, `JUST1KNODE_COUNTRY`, `JUST1KNODE_INTERACTIVE`, `JUST1KNODE_ALLOW_CUSTOM_INSTALL_RM`, `XRAY_VERSION_PINNED`, `XRAY_GEODATA_BASE_URL`, `BACKUP_RETENTION_COUNT`.
 - Docker-стенд (`docker-entrypoint.sh`): `NODE_ROLE`, `PORT`, `GRPC_PORT`, `XRAY_API_KEY`, `LOCATION_CODE`, `DOMAIN`.
 
 ## 5. Неочевидные ограничения, инварианты и жёсткие связи
 
-1. **Изоляция привилегий (`xrayapi` vs `root`):** `xray-api` не имеет прав root, `state.json` открыт ему строго на чтение (`640`), а пересборка Xray/Nginx/UFW делегирована root-службе через файловый триггер `.apply_pending` → `just1knode-apply.path`. Зависший `.apply_running` (по таймауту или старше `btime` ОС) автоматически очищается агентом.
+1. **Изоляция привилегий (`xrayapi` vs `root`):** `xray-api` не имеет прав root, `/etc/just1knode` закрыт для записи группой (`0750`), `state.json` открыт строго на чтение (`640`, без возможности удалить/подменить), а все записываемые агентом файлы изолированы в `/etc/just1knode/api` (`2770`, `ReadWritePaths=/etc/just1knode/api /var/lib/xray-api`). Пересборка Xray/Nginx/UFW делегирована root-службе через файловый триггер `/etc/just1knode/api/.apply_pending` → `just1knode-apply.path`. Зависший `.apply_running` (по таймауту или старше `btime` ОС) игнорируется агентом и очищается root-обработчиком.
 2. **Строго `--workers 1` и `--proxy-headers` в Uvicorn (`xray-api.service`):** `_active_users`, `_active_users_epoch`, `_state_mutation_lock`, `_inflight_op_locks`, `_bridge_health_state` и кэш auth rate-limit живут в памяти одного процесса (несколько воркеров нарушат инварианты). Флаги `--proxy-headers --forwarded-allow-ips=127.0.0.1` критичны для корректного `request.client.host` в auth rate-limit за Nginx `:8444`.
 3. **Жёсткое разделение `vless` (`:std`), `white_internet` (`:wi`) и обратных мостов (`:revbridge`), локационная маршрутизация по email:**
    - Теги инбаундов разделены пространствами имён: `just1k-vless-*` / `just1k-vless-direct` (`vless`; только `just1k-vless-direct` использует `flow: xtls-rprx-vision`) и `just1k-wl-*` (`white_internet`; `flow: ""`).

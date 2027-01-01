@@ -54,6 +54,10 @@ if [[ -z "$SCRIPT_DIR" || ! -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
             JUST1KNODE_REF="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("repo_ref") or "")' "${STATE_FILE:-/etc/just1knode/state.json}" 2>/dev/null || true)"
         fi
         JUST1KNODE_REF="${JUST1KNODE_REF:-main}"
+        if [[ ! "$JUST1KNODE_REF" =~ ^[A-Za-z0-9._/-]+$ || "$JUST1KNODE_REF" == *".."* || "$JUST1KNODE_REF" == -* || "$JUST1KNODE_REF" == /* ]]; then
+            echo "Ошибка: небезопасный repo_ref '${JUST1KNODE_REF}'." >&2
+            exit 1
+        fi
         
         local_archive_urls=()
         if [[ "$JUST1KNODE_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
@@ -90,12 +94,16 @@ if [[ -z "$SCRIPT_DIR" || ! -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
             exit 1
         fi
         
-        if ! tar_entries="$(tar -tzf "$tmp_tar" 2>/dev/null)" || [[ -z "$tar_entries" ]] || printf '%s\n' "$tar_entries" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|^\.\.$)'; then
+        if ! tar_entries="$(tar -tzf "$tmp_tar" 2>/dev/null)" \
+            || [[ -z "$tar_entries" ]] \
+            || printf '%s\n' "$tar_entries" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|^\.\.$)' \
+            || ! tar_verbose="$(tar -tvzf "$tmp_tar" 2>/dev/null)" \
+            || printf '%s\n' "$tar_verbose" | grep -Eq '^[lhbcp]'; then
             rm -rf "$tmp_tar" "$tmp_extract"
-            echo "Ошибка: архив репозитория поврежден или содержит небезопасные пути (path traversal)." >&2
+            echo "Ошибка: архив репозитория поврежден или содержит небезопасные пути/ссылки (path traversal / symlink)." >&2
             exit 1
         fi
-        unset tar_entries
+        unset tar_entries tar_verbose
         tar -xzf "$tmp_tar" -C "$tmp_extract" --strip-components=1 --no-same-owner
         if [[ -d "$tmp_extract/just1knode" ]]; then
             cp -a "$tmp_extract/just1knode/." "$INSTALL_DIR/"
@@ -263,7 +271,7 @@ load_all_transport_modules
 
 # Вспомогательные хелперы статуса для интерфейса v2
 get_bot_connection_label() {
-    local status_file="${STATE_DIR:-/etc/just1knode}/bot_status.json"
+    local status_file="${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/bot_status.json"
     if [[ ! -f "$status_file" ]]; then
         echo -e "${YELLOW}⚪ Ожидает добавления${NC}"
         return 0
@@ -433,7 +441,7 @@ cleanup_unconfirmed_installation() {
         rm -rf "$xray_api_lib" 2>/dev/null || true
     fi
 
-    rm -rf /run/lock/just1knode /run/just1knode* /tmp/just1knode* /tmp/just1k* /tmp/xray* /tmp/update_bak* /tmp/xray_idempotency.db 2>/dev/null || true
+    rm -rf /run/lock/just1knode /run/just1knode_* /tmp/just1knode_* /tmp/just1knode_boot.* /tmp/just1knode_extract.* /tmp/xray_idempotency.db 2>/dev/null || true
 
     local install_dir="${INSTALL_DIR:-/opt/just1knode}"
     install_dir="${install_dir%/}"
@@ -985,7 +993,7 @@ run_doctor() {
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
         log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
         local bridge_probe_res
-        bridge_probe_res=$(python3 - "${LINKS_FILE:-/etc/just1knode/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
+        bridge_probe_res=$(python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
 import json, os, socket, ssl, sys, time
 links_path = sys.argv[1]
 node_role = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -1839,7 +1847,7 @@ uninstall_node() {
     else
         log "Каталог бэкапов сохранен: ${BACKUP_DIR:-/var/backups/just1knode} (используйте --purge-backups для удаления)."
     fi
-    rm -rf /run/lock/just1knode /run/just1knode* /tmp/just1knode* /tmp/just1k* /tmp/xray* /tmp/update_bak* /tmp/xray_idempotency.db "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/xray.service.d" 2>/dev/null || true
+    rm -rf /run/lock/just1knode /run/just1knode_* /tmp/just1knode_* /tmp/just1knode_boot.* /tmp/just1knode_extract.* /tmp/xray_idempotency.db "${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/xray.service.d" 2>/dev/null || true
 
     info "11/11. Удаление глобальной команды и каталога установки..."
     local global_bin="${JUST1KNODE_GLOBAL_BIN:-/usr/local/bin/just1knode}"

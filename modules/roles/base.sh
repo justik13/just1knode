@@ -120,7 +120,13 @@ setup_base_api_nginx() {
     local server_name="_"
     local domain
     domain="$(get_state_val "domain" "")"
-    [[ -n "$domain" && "$domain" != "-" ]] && server_name="${domain} _"
+    if [[ -n "$domain" && "$domain" != "-" ]]; then
+        if validate_fqdn "$domain"; then
+            server_name="${domain} _"
+        else
+            warn "Nginx API: некорректный FQDN '${domain}' в state.json — используется server_name _."
+        fi
+    fi
 
     local tmp_conf
     tmp_conf="$(mktemp "${avail}.XXXXXX" 2>/dev/null || mktemp)"
@@ -132,7 +138,7 @@ server {
     ssl_certificate ${cert_path};
     ssl_certificate_key ${key_path};
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers HIGH:!aNULL:!MD5;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
     server_tokens off;
     access_log off;
 
@@ -141,7 +147,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 60s;
     }
@@ -476,7 +482,8 @@ apply_pending_node_updates() {
     fi
 
     local state_dir="${STATE_DIR:-/etc/just1knode}"
-    local pending_file="${APPLY_PENDING_PATH:-${state_dir}/.apply_pending}"
+    local api_state_dir="${API_STATE_DIR:-${state_dir}/api}"
+    local pending_file="${APPLY_PENDING_PATH:-${api_state_dir}/.apply_pending}"
     local running_file="${state_dir}/.apply_running"
     local result_file="${state_dir}/last_apply.json"
 
@@ -516,9 +523,19 @@ PYEOF
 
     while [[ $pass -lt $max_passes ]]; do
         pass=$((pass + 1))
-        if [[ -f "$pending_file" ]]; then
+        if [[ -L "$pending_file" ]]; then
+            warn "Обнаружен symlink ${pending_file} — удаление."
+            rm -f "$pending_file" 2>/dev/null || true
+        elif [[ -f "$pending_file" ]]; then
+            if [[ -L "$running_file" ]]; then
+                rm -f "$running_file" 2>/dev/null || true
+            fi
             mv -f "$pending_file" "$running_file" 2>/dev/null || true
-            touch "$running_file" 2>/dev/null || true
+            if [[ -f "$running_file" && ! -L "$running_file" ]]; then
+                chown -h root:xrayapi "$running_file" 2>/dev/null || true
+                chmod 644 "$running_file" 2>/dev/null || true
+                touch -h "$running_file" 2>/dev/null || touch "$running_file" 2>/dev/null || true
+            fi
         fi
 
         rc=0

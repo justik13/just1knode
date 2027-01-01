@@ -9,8 +9,9 @@ XRAY_API_LIB="${XRAY_API_LIB:-/var/lib/xray-api}"
 XRAY_API_CONFIG_ENV="${XRAY_API_CONFIG_ENV:-${XRAY_API_ETC}/config.env}"
 SYSTEMD_SYSTEM_DIR="${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}"
 STATE_DIR="${STATE_DIR:-/etc/just1knode}"
+API_STATE_DIR="${API_STATE_DIR:-${STATE_DIR}/api}"
 STATE_FILE="${STATE_FILE:-${STATE_DIR}/state.json}"
-CLIENTS_FILE="${CLIENTS_FILE:-${STATE_DIR}/clients.json}"
+CLIENTS_FILE="${CLIENTS_FILE:-${API_STATE_DIR}/clients.json}"
 
 JUST1KNODE_REPO_URL="${JUST1KNODE_REPO_URL:-https://github.com/justik13/just1knode}"
 JUST1KNODE_REF="${JUST1KNODE_REF:-${JUST1KNODE_BRANCH:-}}"
@@ -69,6 +70,10 @@ deploy_xray_api_sources() {
     elif [[ -f "${XRAY_API_DIR}/app.py" ]]; then
         log "Использование существующих исходников xray-api в ${XRAY_API_DIR}..."
     else
+        if [[ ! "$JUST1KNODE_REF" =~ ^[A-Za-z0-9._/-]+$ || "$JUST1KNODE_REF" == *".."* || "$JUST1KNODE_REF" == -* || "$JUST1KNODE_REF" == /* ]]; then
+            warn "Отклонён небезопасный JUST1KNODE_REF='${JUST1KNODE_REF}'."
+            return 1
+        fi
         log "Автономная загрузка модулей xray-api (ref: $JUST1KNODE_REF)..."
         local tmp_tar
         tmp_tar="$(mktemp /tmp/just1k_repo.XXXXXX.tar.gz 2>/dev/null || mktemp)"
@@ -97,10 +102,14 @@ deploy_xray_api_sources() {
             return 1
         fi
 
-        local tar_entries
-        if ! tar_entries="$(tar -tzf "$tmp_tar" 2>/dev/null)" || [[ -z "$tar_entries" ]] || printf '%s\n' "$tar_entries" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|^\.\.$)'; then
+        local tar_entries tar_verbose
+        if ! tar_entries="$(tar -tzf "$tmp_tar" 2>/dev/null)" \
+            || [[ -z "$tar_entries" ]] \
+            || printf '%s\n' "$tar_entries" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|^\.\.$)' \
+            || ! tar_verbose="$(tar -tvzf "$tmp_tar" 2>/dev/null)" \
+            || printf '%s\n' "$tar_verbose" | grep -Eq '^[lhbcp]'; then
             rm -rf "$tmp_tar" "$tmp_extracted"
-            warn "Архив репозитория для xray-api поврежден или содержит небезопасные пути."
+            warn "Архив репозитория для xray-api поврежден или содержит небезопасные пути/ссылки."
             return 1
         fi
         if ! tar -xzf "$tmp_tar" -C "$tmp_extracted" --strip-components=1 --no-same-owner 2>/dev/null; then
@@ -237,19 +246,27 @@ deploy_apply_trigger_units() {
     mkdir -p "$systemd_dir" 2>/dev/null || true
 
     if [[ -f "${src_dir}/just1knode-apply.path" && -f "${src_dir}/just1knode-apply.service" ]]; then
-        if ! python3 - "$src_dir" "$systemd_dir" "$global_bin" "${STATE_DIR:-/etc/just1knode}" <<'PY'
+        if ! python3 - "$src_dir" "$systemd_dir" "$global_bin" "${STATE_DIR:-/etc/just1knode}" "${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}" <<'PY'
 import pathlib
+import re
 import sys
 
 src_dir = pathlib.Path(sys.argv[1])
 dst_dir = pathlib.Path(sys.argv[2])
 global_bin = sys.argv[3]
 state_dir = sys.argv[4]
+api_state_dir = sys.argv[5]
+
+replacements = {
+    "/usr/local/bin/just1knode": global_bin,
+    "/etc/just1knode/api": api_state_dir,
+    "/etc/just1knode": state_dir,
+}
+pattern = re.compile("|".join(re.escape(k) for k in sorted(replacements, key=len, reverse=True)))
 
 for name in ("just1knode-apply.service", "just1knode-apply.path"):
     text = (src_dir / name).read_text(encoding="utf-8")
-    text = text.replace("/usr/local/bin/just1knode", global_bin)
-    text = text.replace("/etc/just1knode", state_dir)
+    text = pattern.sub(lambda m: replacements[m.group(0)], text)
     (dst_dir / name).write_text(text, encoding="utf-8")
 PY
         then
@@ -262,7 +279,7 @@ PY
 Description=Just1kNode Pending Configuration Trigger Path
 
 [Path]
-PathExists=${STATE_DIR}/.apply_pending
+PathExists=${API_STATE_DIR}/.apply_pending
 Unit=just1knode-apply.service
 
 [Install]
@@ -283,16 +300,19 @@ EOF
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload 2>/dev/null || true
         systemctl enable --now just1knode-apply.path >/dev/null 2>&1 || true
+        systemctl restart just1knode-apply.path >/dev/null 2>&1 || true
     fi
 }
 
 harden_node_permissions() {
+    local force_migrate=0
+    if [[ "${1:-}" == "--force-migrate" ]]; then
+        force_migrate=1
+    fi
     local le_dir="${LETSENCRYPT_DIR:-/etc/letsencrypt}"
     local xray_cfg_dir="${XRAY_CONFIG_DIR:-/usr/local/etc/xray}"
     local state_dir="${STATE_DIR:-/etc/just1knode}"
     local state_file="${STATE_FILE:-${state_dir}/state.json}"
-    local clients_file="${CLIENTS_FILE:-${state_dir}/clients.json}"
-    local links_file="${LINKS_FILE:-${state_dir}/links.json}"
 
     local has_xrayapi=0
     if getent group xrayapi >/dev/null 2>&1; then
@@ -321,6 +341,8 @@ harden_node_permissions() {
             chown -h root:xrayapi "${xray_cfg_dir}/tls" 2>/dev/null || true
         fi
         chmod 750 "${xray_cfg_dir}/tls" 2>/dev/null || true
+        find "${xray_cfg_dir}/tls" -maxdepth 1 -type f -name "*privkey.pem" -exec chown root:root {} + -exec chmod 600 {} + 2>/dev/null || true
+        find "${xray_cfg_dir}/tls" -maxdepth 1 -type f -name "*fullchain.pem" -exec chmod 644 {} + 2>/dev/null || true
     fi
     if [[ -L "${xray_cfg_dir}/config.json" ]]; then
         warn "Обнаружен неожиданный symlink ${xray_cfg_dir}/config.json — удаление для защиты от symlink PrivEsc."
@@ -332,23 +354,49 @@ harden_node_permissions() {
         chmod 640 "${xray_cfg_dir}/config.json" 2>/dev/null || true
     fi
 
-    # Права на каталог состояния (SGID 2770; state.json — read-only 640 для группы xrayapi)
+    # Права на каталог состояния: /etc/just1knode — 750 root:xrayapi (state.json immutable для xrayapi),
+    # записываемые xrayapi файлы изолированы в /etc/just1knode/api (SGID 2770).
+    local api_state_dir="${API_STATE_DIR:-${state_dir}/api}"
     if [[ -d "${state_dir}" && ! -L "${state_dir}" ]]; then
-        if [[ $has_xrayapi -eq 1 ]]; then
-            chown -Rh root:xrayapi "${state_dir}" 2>/dev/null || true
+        mkdir -p "${api_state_dir}" 2>/dev/null || true
+        if declare -F _migrate_legacy_api_state_files >/dev/null 2>&1; then
+            _migrate_legacy_api_state_files "${state_dir}" "${api_state_dir}" "${force_migrate}"
+        else
+            local _mig _src _dst
+            for _mig in clients.json links.json .apply_pending bot_status.json idempotency.db idempotency.db-wal idempotency.db-shm; do
+                _src="${state_dir}/${_mig}"
+                _dst="${api_state_dir}/${_mig}"
+                if [[ "$force_migrate" != "1" ]]; then
+                    if [[ "$_mig" == "links.json" && "${LINKS_FILE:-}" == "$_src" ]]; then
+                        continue
+                    fi
+                    if [[ "$_mig" == "clients.json" && "${CLIENTS_FILE:-}" == "$_src" ]]; then
+                        continue
+                    fi
+                fi
+                if [[ -L "$_src" ]]; then
+                    rm -f "$_src" 2>/dev/null || true
+                elif [[ -f "$_src" && ! -e "$_dst" ]]; then
+                    mv -n "$_src" "$_dst" 2>/dev/null || true
+                fi
+            done
         fi
-        chmod 2770 "${state_dir}" 2>/dev/null || true
+        if [[ $has_xrayapi -eq 1 ]]; then
+            chown -h root:xrayapi "${state_dir}" "${api_state_dir}" 2>/dev/null || true
+        fi
+        chmod 750 "${state_dir}" 2>/dev/null || true
+        chmod 2770 "${api_state_dir}" 2>/dev/null || true
         local _f _m _pair
         for _pair in \
-            "${clients_file}:660" \
             "${state_file}:640" \
-            "${links_file}:660" \
             "${state_dir}/last_apply.json:644" \
-            "${state_dir}/bot_status.json:640" \
             "${state_dir}/module_errors.json:640" \
             "${state_dir}/.applied_xray_hash:644" \
-            "${state_dir}/.apply_pending:660" \
-            "${state_dir}/.apply_running:644"; do
+            "${state_dir}/.apply_running:644" \
+            "${api_state_dir}/clients.json:660" \
+            "${api_state_dir}/links.json:660" \
+            "${api_state_dir}/bot_status.json:640" \
+            "${api_state_dir}/.apply_pending:660"; do
             _f="${_pair%:*}"
             _m="${_pair##*:}"
             if [[ -L "$_f" ]]; then
@@ -362,11 +410,11 @@ harden_node_permissions() {
             fi
         done
         if [[ $has_xrayapi -eq 1 ]]; then
-            find "${state_dir}" -maxdepth 1 -type f -name "*.lock" -exec chown -h root:xrayapi {} + 2>/dev/null || true
-            find "${state_dir}" -maxdepth 1 -type f -name "idempotency.db*" -exec chown -h root:xrayapi {} + 2>/dev/null || true
+            find "${api_state_dir}" -maxdepth 1 -type f -name "*.lock" -exec chown -h root:xrayapi {} + 2>/dev/null || true
+            find "${api_state_dir}" -maxdepth 1 -type f -name "idempotency.db*" -exec chown -h root:xrayapi {} + 2>/dev/null || true
         fi
-        find "${state_dir}" -maxdepth 1 -type f -name "*.lock" -exec chmod 660 {} + 2>/dev/null || true
-        find "${state_dir}" -maxdepth 1 -type f -name "idempotency.db*" -exec chmod 660 {} + 2>/dev/null || true
+        find "${api_state_dir}" -maxdepth 1 -type f -name "*.lock" -exec chmod 660 {} + 2>/dev/null || true
+        find "${api_state_dir}" -maxdepth 1 -type f -name "idempotency.db*" -exec chmod 660 {} + 2>/dev/null || true
     fi
 }
 
@@ -392,17 +440,21 @@ deploy_xray_api_service() {
         return 1
     fi
 
-    cat > "${XRAY_API_CONFIG_ENV}" <<EOF
+    (
+        umask 027
+        cat > "${XRAY_API_CONFIG_ENV}" <<EOF
 XRAY_API_KEY=${api_key}
 XRAY_GRPC_HOST=127.0.0.1
 XRAY_GRPC_PORT=10085
-CLIENTS_FILE_PATH=${STATE_DIR}/clients.json
-LINKS_FILE_PATH=${STATE_DIR}/links.json
-APPLY_PENDING_PATH=${STATE_DIR}/.apply_pending
+API_STATE_DIR=${API_STATE_DIR}
+CLIENTS_FILE_PATH=${API_STATE_DIR}/clients.json
+LINKS_FILE_PATH=${API_STATE_DIR}/links.json
+APPLY_PENDING_PATH=${API_STATE_DIR}/.apply_pending
 MODULE_ERRORS_PATH=${STATE_DIR}/module_errors.json
 EPOCH_FILE_PATH=${XRAY_API_LIB}/epoch.json
 STATE_FILE_PATH=${STATE_FILE}
 EOF
+    )
 
     chmod 640 "${XRAY_API_CONFIG_ENV}"
     chown root:xrayapi "${XRAY_API_CONFIG_ENV}" 2>/dev/null || true
@@ -410,11 +462,25 @@ EOF
     chown -R xrayapi:xrayapi "${XRAY_API_LIB}" 2>/dev/null || true
     chmod 750 "${XRAY_API_LIB}"
 
-    # Права на чтение/синхронизацию TLS сертификатов, конфигурации Xray и каталога состояния
+    # Права на чтение/синхронизацию TLS сертификатов, конфигурации Xray и каталога состояния.
+    # Если мигрируем legacy-файлы (включая SQLite WAL) из ${STATE_DIR} в ${API_STATE_DIR},
+    # сначала чисто останавливаем xray-api, чтобы не переносить открытые WAL-файлы под живым процессом.
+    local _need_legacy_mig=0
+    local _chk
+    for _chk in clients.json links.json .apply_pending bot_status.json idempotency.db idempotency.db-wal idempotency.db-shm; do
+        if [[ -f "${STATE_DIR}/${_chk}" && ! -L "${STATE_DIR}/${_chk}" && ! -e "${API_STATE_DIR}/${_chk}" ]]; then
+            _need_legacy_mig=1
+            break
+        fi
+    done
+    if [[ $_need_legacy_mig -eq 1 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray-api 2>/dev/null; then
+        systemctl stop xray-api 2>/dev/null || true
+    fi
+
     local le_dir="${LETSENCRYPT_DIR:-/etc/letsencrypt}"
     local xray_cfg_dir="${XRAY_CONFIG_DIR:-/usr/local/etc/xray}"
     mkdir -p "${le_dir}/live" "${xray_cfg_dir}/tls" 2>/dev/null || true
-    harden_node_permissions
+    harden_node_permissions --force-migrate
 
     # Финальная синхронизация прав на каталог агента
     chown -R root:xrayapi "${XRAY_API_DIR}" 2>/dev/null || true
@@ -429,19 +495,22 @@ EOF
         return 1
     fi
     if ! python3 - "$service_tpl" "${SYSTEMD_SYSTEM_DIR}/xray-api.service" \
-        "${XRAY_API_DIR}" "${XRAY_API_CONFIG_ENV}" "${STATE_DIR}" "${XRAY_API_LIB}" <<'PYEOF'
+        "${XRAY_API_DIR}" "${XRAY_API_CONFIG_ENV}" "${STATE_DIR}" "${API_STATE_DIR}" "${XRAY_API_LIB}" <<'PYEOF'
+import re
 import sys
 
-src, dst, api_dir, env_file, state_dir, lib_dir = sys.argv[1:7]
+src, dst, api_dir, env_file, state_dir, api_state_dir, lib_dir = sys.argv[1:8]
 with open(src, "r", encoding="utf-8") as fh:
     content = fh.read()
-for old, new in (
-    ("/opt/xray-api", api_dir),
-    ("/etc/xray-api/config.env", env_file),
-    ("/etc/just1knode", state_dir),
-    ("/var/lib/xray-api", lib_dir),
-):
-    content = content.replace(old, new)
+replacements = {
+    "/opt/xray-api": api_dir,
+    "/etc/xray-api/config.env": env_file,
+    "/etc/just1knode/api": api_state_dir,
+    "/etc/just1knode": state_dir,
+    "/var/lib/xray-api": lib_dir,
+}
+pattern = re.compile("|".join(re.escape(k) for k in sorted(replacements, key=len, reverse=True)))
+content = pattern.sub(lambda m: replacements[m.group(0)], content)
 with open(dst, "w", encoding="utf-8", newline="\n") as fh:
     fh.write(content)
 PYEOF
