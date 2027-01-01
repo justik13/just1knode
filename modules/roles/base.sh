@@ -570,6 +570,13 @@ role_display_name() {
     esac
 }
 
+_reset_eu_bridge_state_vals() {
+    set_state_val "relay_port" "443"
+    set_state_val "bridge_transport" "vision"
+    set_state_val "bridge_fp" "hellochrome_155"
+    set_state_val "bridge_xhttp_path" ""
+}
+
 change_role_guarded() {
     check_root
     init_state_dir
@@ -596,6 +603,7 @@ change_role_guarded() {
     fi
 
     set_state_val "role" "unconfigured"
+    _reset_eu_bridge_state_vals
     save_links_json "{}"
     rm -f "${NGINX_CONF_DIR:-/etc/nginx}/sites-enabled/just1k-ru-hub.conf" \
           "${NGINX_CONF_DIR:-/etc/nginx}/sites-available/just1k-ru-hub.conf" \
@@ -712,6 +720,7 @@ select_role_wizard() {
     fi
 
     if [[ "$new_role" == "ru_hub" ]]; then
+        _reset_eu_bridge_state_vals
         setup_base_api_nginx || true
         if command -v systemctl >/dev/null 2>&1; then
             systemctl try-restart xray-api 2>/dev/null || true
@@ -720,9 +729,7 @@ select_role_wizard() {
         log "✔ Роль 'РУ ХАБ' активирована! Выберите транспортные модули."
         ru_hub_menu
     elif [[ "$new_role" == "eu_hub" ]]; then
-        set_state_val "relay_port" "443"
-        set_state_val "bridge_transport" "vision"
-        set_state_val "bridge_fp" "hellochrome_155"
+        _reset_eu_bridge_state_vals
         if ! apply_v2_hub_configuration; then
             warn "Ошибка активации Зарубежного ХАБа."
             return 1
@@ -730,6 +737,7 @@ select_role_wizard() {
         log "✔ Роль 'Зарубежный ХАБ' активирована!"
         eu_hub_menu
     elif [[ "$new_role" == "exit_node" ]]; then
+        _reset_eu_bridge_state_vals
         if ! apply_v2_hub_configuration; then
             warn "Ошибка активации Выходной НОДы."
             return 1

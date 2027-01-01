@@ -181,7 +181,7 @@ _eu_hub_change_bridge_fp() {
     echo ""
     echo -e "  Текущий uTLS отпечаток моста: ${CYAN}${cur_fp}${NC}"
     echo -e "  ${BOLD}[1]${NC} hellochrome_155"
-    echo -e "  ${BOLD}[2]${NC} chrome"
+    echo -e "  ${BOLD}[2]${NC} chrome (идентичен hellochrome_155 на Xray 26.12+)"
     echo -e "  ${BOLD}[3]${NC} firefox"
     echo -e "  ${BOLD}[0]${NC} Отмена"
     read -rp "Выберите отпечаток [0-3]: " fp_choice || true
