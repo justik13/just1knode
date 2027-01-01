@@ -21,6 +21,12 @@ init_state_dir() {
     for _mig in clients.json links.json .apply_pending bot_status.json idempotency.db idempotency.db-wal idempotency.db-shm; do
         _src="${STATE_DIR}/${_mig}"
         _dst="${API_STATE_DIR}/${_mig}"
+        if [[ "$_mig" == "links.json" && "$LINKS_FILE" == "$_src" ]]; then
+            continue
+        fi
+        if [[ "$_mig" == "clients.json" && "$CLIENTS_FILE" == "$_src" ]]; then
+            continue
+        fi
         if [[ -L "$_src" ]]; then
             rm -f "$_src" 2>/dev/null || true
         elif [[ -f "$_src" && ! -e "$_dst" ]]; then
