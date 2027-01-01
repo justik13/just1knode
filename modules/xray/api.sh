@@ -413,11 +413,29 @@ EOF
         warn "Шаблон ${service_tpl} не найден."
         return 1
     fi
-    sed -e "s|/opt/xray-api|${XRAY_API_DIR}|g" \
-        -e "s|/etc/xray-api/config.env|${XRAY_API_CONFIG_ENV}|g" \
-        -e "s|/etc/just1knode|${STATE_DIR}|g" \
-        -e "s|/var/lib/xray-api|${XRAY_API_LIB}|g" \
-        "$service_tpl" > "${SYSTEMD_SYSTEM_DIR}/xray-api.service"
+    if ! python3 - "$service_tpl" "${SYSTEMD_SYSTEM_DIR}/xray-api.service" \
+        "${XRAY_API_DIR}" "${XRAY_API_CONFIG_ENV}" "${STATE_DIR}" "${XRAY_API_LIB}" <<'PYEOF'
+import re
+import sys
+
+src, dst, api_dir, env_file, state_dir, lib_dir = sys.argv[1:7]
+replacements = {
+    "/opt/xray-api": api_dir,
+    "/etc/xray-api/config.env": env_file,
+    "/etc/just1knode": state_dir,
+    "/var/lib/xray-api": lib_dir,
+}
+pattern = re.compile("|".join(re.escape(k) for k in replacements))
+with open(src, "r", encoding="utf-8") as fh:
+    content = fh.read()
+rendered = pattern.sub(lambda m: replacements[m.group(0)], content)
+with open(dst, "w", encoding="utf-8", newline="\n") as fh:
+    fh.write(rendered)
+PYEOF
+    then
+        warn "Не удалось сформировать ${SYSTEMD_SYSTEM_DIR}/xray-api.service из шаблона ${service_tpl}."
+        return 1
+    fi
     chmod 644 "${SYSTEMD_SYSTEM_DIR}/xray-api.service" 2>/dev/null || true
 
     systemctl daemon-reload

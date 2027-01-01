@@ -476,6 +476,7 @@ def build_ru_hub_nginx(
             "    listen 127.0.0.1:8080 default_server proxy_protocol;\n"
             "    server_name _;\n"
             "    server_tokens off;\n"
+            "    access_log off;\n"
             "    return 444;\n"
             "}\n\n"
         )
@@ -485,6 +486,7 @@ def build_ru_hub_nginx(
             "    listen 443 ssl http2 default_server;\n"
             "    server_name _;\n"
             "    server_tokens off;\n"
+            "    access_log off;\n"
             "    ssl_reject_handshake on;\n"
             "}\n\n"
         )
@@ -494,6 +496,7 @@ def build_ru_hub_nginx(
             "    listen 443 ssl http2 default_server;\n"
             "    server_name _;\n"
             "    server_tokens off;\n"
+            "    access_log off;\n"
             f"    ssl_certificate {c_file};\n"
             f"    ssl_certificate_key {k_file};\n"
             "    return 444;\n"
@@ -570,6 +573,7 @@ def build_ru_hub_nginx(
                 "        proxy_set_header X-Forwarded-For $just1k_sub_xff;\n"
                 "        proxy_buffering off;\n"
                 "        proxy_request_buffering off;\n"
+                "        access_log off;\n"
                 "    }\n"
             )
 
@@ -656,6 +660,7 @@ def build_ru_hub_nginx(
         + "    real_ip_recursive on;\n\n"
         + "\n".join(loc_blocks) + "\n"
         + "    location / {\n"
+        + "        access_log off;\n"
         '        return 404 "Not Found\\n";\n'
         "    }\n"
         "}\n"

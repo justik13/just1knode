@@ -1392,6 +1392,11 @@ PYEOF
         echo -e "  ${RED}✗${NC} IPv6 активен (защита от утечек трафика выключена, выполните: just1knode update)"
         failed=$((failed + 1))
     fi
+    if is_ssh_socket_ipv6_risk "$sysctl_conf"; then
+        echo -e "  ${YELLOW}!${NC} ${BOLD}РИСК ПОТЕРИ SSH ПОСЛЕ ПЕРЕЗАГРУЗКИ:${NC} ssh.socket активен/включен при disable_ipv6=1 без явного IPv4 ListenStream=0.0.0.0:<port>!"
+        echo -e "    ${DIM:-}Исправление (вручную): sudo systemctl edit ssh.socket -> добавьте [Socket], пустую ListenStream= и ListenStream=0.0.0.0:22, затем sudo systemctl daemon-reload && sudo systemctl restart ssh.socket${NC}"
+        warnings=$((warnings + 1))
+    fi
 
     log "12. Проверка сетевого стелс-режима (ICMP Echo)..."
     local icmp_val="0"
