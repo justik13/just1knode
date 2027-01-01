@@ -116,10 +116,10 @@ def test_ru_hub_uses_sockopt_domain_strategy_and_valid_invariants(tmp_path: Path
     clients = {
         "clients": {
             c_std: {
-                "service_states": {"vless": {"is_active": True, "tombstone": False}},
+                "service_states": {"vless": {"is_active": True}},
             },
             c_wi: {
-                "service_states": {"white_internet": {"is_active": True, "tombstone": False}},
+                "service_states": {"white_internet": {"is_active": True}},
             },
         }
     }

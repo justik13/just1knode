@@ -82,14 +82,12 @@ def test_batch_sync_persists_vless_v9_when_white_internet_v10_exists(
         uid: {
             "is_active": True,
             "version": 10,
-            "tombstone": False,
             "service": "white_internet",
             "services": ["white_internet"],
             "service_states": {
                 "white_internet": {
                     "is_active": True,
                     "version": 10,
-                    "tombstone": False,
                     "email": f"{uid}:wi",
                 }
             },
@@ -121,7 +119,7 @@ def test_batch_sync_persists_vless_v9_when_white_internet_v10_exists(
     svc_states = persisted[uid]["service_states"]
     assert svc_states["vless"]["is_active"] is True
     assert svc_states["vless"]["version"] == 9
-    assert svc_states["vless"]["tombstone"] is False
+    assert "tombstone" not in svc_states["vless"]
     assert svc_states["white_internet"]["is_active"] is True
     assert svc_states["white_internet"]["version"] == 10
     assert set(persisted[uid]["services"]) == {"vless", "white_internet"}
@@ -135,14 +133,12 @@ def test_batch_sync_white_internet_tombstone_does_not_block_vless(
         uid: {
             "is_active": False,
             "version": 12,
-            "tombstone": True,
             "service": "white_internet",
             "services": [],
             "service_states": {
                 "white_internet": {
                     "is_active": False,
                     "version": 12,
-                    "tombstone": True,
                     "email": f"{uid}:wi",
                 }
             },
@@ -173,8 +169,9 @@ def test_batch_sync_white_internet_tombstone_does_not_block_vless(
     svc_states = persisted[uid]["service_states"]
     assert svc_states["vless"]["is_active"] is True
     assert svc_states["vless"]["version"] == 5
-    assert svc_states["vless"]["tombstone"] is False
-    assert svc_states["white_internet"]["tombstone"] is True
+    assert "tombstone" not in svc_states["vless"]
+    assert svc_states["white_internet"]["is_active"] is False
+    assert svc_states["white_internet"]["version"] == 12
 
 
 def test_batch_sync_legacy_entry_without_service_states_preserves_monotonic_fencing(
@@ -185,7 +182,6 @@ def test_batch_sync_legacy_entry_without_service_states_preserves_monotonic_fenc
         uid: {
             "is_active": True,
             "version": 10,
-            "tombstone": False,
             "email": f"{uid}:std",
         }
     }
@@ -220,7 +216,6 @@ def test_batch_sync_legacy_entry_without_service_states_preserves_monotonic_fenc
             data[uid] = {
                 "is_active": False,
                 "version": 15,
-                "tombstone": False,
                 "email": f"{uid}:std",
             }
         return data

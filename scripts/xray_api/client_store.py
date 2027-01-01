@@ -74,12 +74,12 @@ class ClientStore:
             raise ClientStoreCorruptedError(f"Failed to read {self.file_path}: {e}") from e
 
     def load_clients(self) -> Set[str]:
-        """Returns set of currently active client UUIDs, excluding tombstones."""
+        """Returns set of currently active client UUIDs."""
         entries = self.load_client_entries()
         return {
             u
             for u, meta in entries.items()
-            if meta.get("is_active", True) is True and not meta.get("tombstone", False)
+            if meta.get("is_active", True) is True
         }
 
     def save_client_entries(self, entries: Dict[str, Dict[str, Any]]) -> bool:
@@ -88,7 +88,6 @@ class ClientStore:
             f"{self.file_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         )
         now_ts = time.time()
-        tombstone_cutoff = now_ts - (14 * 86400.0)
         inactive_cutoff = now_ts - (30 * 86400.0)
 
         def _should_prune(meta: Dict[str, Any]) -> bool:
@@ -98,8 +97,6 @@ class ClientStore:
                 updated_at = float(meta.get("updated_at", 0) or 0)
             except (TypeError, ValueError):
                 updated_at = 0.0
-            if meta.get("tombstone") is True and updated_at < tombstone_cutoff:
-                return True
             if updated_at > 0 and updated_at < inactive_cutoff and meta.get("is_active", True) is False:
                 svc_states = meta.get("service_states")
                 if not isinstance(svc_states, dict) or all(
@@ -121,7 +118,7 @@ class ClientStore:
                 [
                     u
                     for u, m in entries.items()
-                    if m.get("is_active", True) is True and not m.get("tombstone", False)
+                    if m.get("is_active", True) is True
                 ]
             ),
         }
@@ -377,7 +374,6 @@ class ClientStore:
             curr_service_states[svc_name] = {
                 "is_active": True,
                 "version": new_svc_ver,
-                "tombstone": False,
                 "updated_at": now_ts,
                 "email": svc_email,
             }
@@ -389,7 +385,7 @@ class ClientStore:
                     other_st["email"] = other_em
                     curr_service_emails[other_s] = other_em
             active_services = [
-                s for s, st in curr_service_states.items() if st.get("is_active") is True and not st.get("tombstone", False)
+                s for s, st in curr_service_states.items() if st.get("is_active") is True
             ]
             global_ver = max(
                 (st.get("version", 0) for st in curr_service_states.values() if isinstance(st, dict)),
@@ -402,7 +398,6 @@ class ClientStore:
                 "service": svc_name,
                 "service_states": curr_service_states,
                 "service_emails": curr_service_emails,
-                "tombstone": False,
                 "updated_at": now_ts,
                 "email": svc_email,
             }
@@ -426,7 +421,6 @@ class ClientStore:
                 curr_service_states[s] = {
                     "is_active": False,
                     "version": new_svc_ver,
-                    "tombstone": False,
                     "updated_at": now_ts,
                     "email": s_email,
                 }
@@ -438,7 +432,7 @@ class ClientStore:
                     other_st["email"] = other_em
                     curr_service_emails[other_s] = other_em
             active_services = [
-                s for s, st in curr_service_states.items() if st.get("is_active") is True and not st.get("tombstone", False)
+                s for s, st in curr_service_states.items() if st.get("is_active") is True
             ]
             global_ver = max(
                 (st.get("version", 0) for st in curr_service_states.values() if isinstance(st, dict)),

@@ -237,10 +237,25 @@ deploy_apply_trigger_units() {
     mkdir -p "$systemd_dir" 2>/dev/null || true
 
     if [[ -f "${src_dir}/just1knode-apply.path" && -f "${src_dir}/just1knode-apply.service" ]]; then
-        cp -f "${src_dir}/just1knode-apply.path" "${systemd_dir}/just1knode-apply.path"
-        sed "s|/usr/local/bin/just1knode|${global_bin}|g; s|/etc/just1knode|${STATE_DIR}|g" \
-            "${src_dir}/just1knode-apply.service" > "${systemd_dir}/just1knode-apply.service"
-        sed -i "s|/etc/just1knode|${STATE_DIR}|g" "${systemd_dir}/just1knode-apply.path" 2>/dev/null || true
+        if ! python3 - "$src_dir" "$systemd_dir" "$global_bin" "${STATE_DIR:-/etc/just1knode}" <<'PY'
+import pathlib
+import sys
+
+src_dir = pathlib.Path(sys.argv[1])
+dst_dir = pathlib.Path(sys.argv[2])
+global_bin = sys.argv[3]
+state_dir = sys.argv[4]
+
+for name in ("just1knode-apply.service", "just1knode-apply.path"):
+    text = (src_dir / name).read_text(encoding="utf-8")
+    text = text.replace("/usr/local/bin/just1knode", global_bin)
+    text = text.replace("/etc/just1knode", state_dir)
+    (dst_dir / name).write_text(text, encoding="utf-8")
+PY
+        then
+            warn "Не удалось сгенерировать systemd-юниты just1knode-apply через python3."
+            return 1
+        fi
     else
         cat > "${systemd_dir}/just1knode-apply.path" <<EOF
 [Unit]
