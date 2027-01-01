@@ -647,7 +647,7 @@ def build_ru_hub_nginx(
                 f"        proxy_ssl_name {bot_domain};\n"
                 "        proxy_ssl_verify on;\n"
                 "        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;\n"
-                "        proxy_ssl_verify_depth 3;\n"
+                "        proxy_ssl_verify_depth 5;\n"
                 "        proxy_connect_timeout 5s;\n"
                 "        proxy_read_timeout 15s;\n"
                 "        proxy_send_timeout 15s;\n"
