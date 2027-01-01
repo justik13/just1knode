@@ -549,7 +549,7 @@ EOF
         warn "Контроль перегрузки BBR не активирован в ядре (текущий: $bbr_curr). Проверьте поддержку BBR хостинг-провайдером."
     fi
     if is_ssh_socket_ipv6_risk "$conf_path"; then
-        warn "РИСК ПОТЕРИ SSH ПОСЛЕ ПЕРЕЗАГРУЗКИ: ssh.socket активен/включен при disable_ipv6=1 без явного IPv4 ListenStream=0.0.0.0:<port>! Выполните вручную: sudo systemctl edit ssh.socket -> добавьте [Socket], пустую строку ListenStream= и ListenStream=0.0.0.0:22 (замените на ваш SSH-порт), затем sudo systemctl daemon-reload && sudo systemctl restart ssh.socket"
+        warn "РИСК ПОТЕРИ SSH ПОСЛЕ ПЕРЕЗАГРУЗКИ: ssh.socket активен/включен при disable_ipv6=1 без явного IPv4 ListenStream=0.0.0.0:<ваш_SSH_порт>! Сначала проверьте реальный порт SSH (например, sudo sshd -T | grep ^port — на узлах часто используется нестандартный порт). Перед перезапуском подготовьте VNC/rescue-консоль или вторую открытую SSH-сессию! Вручную выполните: sudo systemctl edit ssh.socket -> добавьте [Socket], пустую строку ListenStream= и ListenStream=0.0.0.0:<ваш_SSH_порт>, затем sudo systemctl daemon-reload && sudo systemctl restart ssh.socket. Не закрывайте текущую сессию, пока не проверите ss -tlnp и новый вход по SSH."
     fi
 }
 
