@@ -191,7 +191,7 @@ server {
     access_log off;
 
     location / {
-        return 404 "Not Found\n";
+        return 404;
     }
 }
 
@@ -202,7 +202,7 @@ ${h2_listen}
     access_log off;
 
     location / {
-        return 404 "Not Found\n";
+        return 404;
     }
 }
 EOF

@@ -72,11 +72,15 @@ assemble_v2_hub_config() {
     fi
 
     local ssl_reject_avail="false"
+    local http2_dir_avail="false"
     if command -v nginx >/dev/null 2>&1; then
         local ngx_ver=""
         ngx_ver="$(nginx -v 2>&1 | sed -nE 's/.*nginx\/([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1 || true)"
         if [[ -n "$ngx_ver" ]] && python3 -c 'import sys; p=[int(x) for x in sys.argv[1].split(".")]; sys.exit(0 if tuple(p[:3]) >= (1, 19, 4) else 1)' "$ngx_ver" 2>/dev/null; then
             ssl_reject_avail="true"
+        fi
+        if [[ -n "$ngx_ver" ]] && python3 -c 'import sys; p=[int(x) for x in sys.argv[1].split(".")]; sys.exit(0 if tuple(p[:3]) >= (1, 25, 1) else 1)' "$ngx_ver" 2>/dev/null; then
+            http2_dir_avail="true"
         fi
     fi
 
@@ -103,7 +107,7 @@ assemble_v2_hub_config() {
         "$state_file" "$clients_file" "$links_file" \
         "$tmp_xray" "$tmp_nginx" "$tmp_upstreams" \
         "$xray_tls_dir" "$le_dir" "$cdn_specs_json" \
-        "$broken_csv" "$ssl_reject_avail" > "$meta_tmp"
+        "$broken_csv" "$ssl_reject_avail" "$http2_dir_avail" > "$meta_tmp"
     then
         rm -f "$tmp_xray" "$tmp_nginx" "$tmp_upstreams" "$meta_tmp" 2>/dev/null || true
         return 1
