@@ -37,7 +37,8 @@ init_state_dir() {
     mkdir -p "$STATE_DIR" "$API_STATE_DIR"
     chown root:xrayapi "$STATE_DIR" "$API_STATE_DIR" 2>/dev/null || true
     # Root-only writable parent keeps state.json immutable to xrayapi; only api/ is group-writable.
-    chmod 750 "$STATE_DIR" 2>/dev/null || true
+    chmod 0750 "$STATE_DIR" 2>/dev/null || true
+    chmod g-s "$STATE_DIR" 2>/dev/null || true
     chmod 2770 "$API_STATE_DIR" 2>/dev/null || true
 
     # One-time safe migration of legacy xrayapi-writable files into API_STATE_DIR

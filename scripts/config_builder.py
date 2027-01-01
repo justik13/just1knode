@@ -408,7 +408,7 @@ def _antiabuse_rules() -> list[dict[str, Any]]:
                 "240.0.0.0/4",
                 "::/128",
                 "::1/128",
-                "::ffff:0:0/96",
+                # ::ffff:0:0/96 omitted: Xray 26.12.22/Go net.ParseCIDR converts IPv4-mapped IPv6 to 4-byte IPv4 and rejects /96; IPv4 rules above + ip6tables cover it.
                 "64:ff9b::/96",
                 "fc00::/7",
                 "fe80::/10",
