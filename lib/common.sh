@@ -549,13 +549,13 @@ EOF
         warn "Контроль перегрузки BBR не активирован в ядре (текущий: $bbr_curr). Проверьте поддержку BBR хостинг-провайдером."
     fi
     if is_ssh_socket_ipv6_risk "$conf_path"; then
-        warn "РИСК ПОТЕРИ SSH ПОСЛЕ ПЕРЕЗАГРУЗКИ: ssh.socket активен/включен при disable_ipv6=1 без явного IPv4 ListenStream=0.0.0.0:<ваш_SSH_порт>! Сначала проверьте реальный порт SSH (например, sudo sshd -T | grep ^port — на узлах часто используется нестандартный порт). Перед перезапуском подготовьте VNC/rescue-консоль или вторую открытую SSH-сессию! Вручную выполните: sudo systemctl edit ssh.socket -> добавьте [Socket], пустую строку ListenStream= и ListenStream=0.0.0.0:<ваш_SSH_порт>, затем sudo systemctl daemon-reload && sudo systemctl restart ssh.socket. Не закрывайте текущую сессию, пока не проверите ss -tlnp и новый вход по SSH."
+        warn "РИСК ПОТЕРИ SSH ПОСЛЕ ПЕРЕЗАГРУЗКИ: ssh.socket активен/включен при disable_ipv6=1 без чистого IPv4-only ListenStream=0.0.0.0:<ваш_SSH_порт>! Сначала проверьте реальный порт SSH (например, sudo sshd -T | grep ^port — на узлах часто используется нестандартный порт). Перед перезапуском подготовьте VNC/rescue-консоль или вторую открытую SSH-сессию! Вручную выполните: sudo systemctl edit ssh.socket -> добавьте [Socket], пустую строку ListenStream= и ListenStream=0.0.0.0:<ваш_SSH_порт>, затем sudo systemctl daemon-reload && sudo systemctl restart ssh.socket. Не закрывайте текущую сессию, пока не проверите ss -tlnp и новый вход по SSH."
     fi
 }
 
 # Read-only проверка риска отказа ssh.socket после перезагрузки при отключенном IPv6.
 # Возвращает 0, если ssh.socket активен/включен И disable_ipv6=1 (в ядре или sysctl drop-in),
-# при этом в effective Listen/ListenStream отсутствует явный IPv4-адрес 0.0.0.0:<port>.
+# при этом в effective Listen/ListenStream отсутствует 0.0.0.0:<port> ИЛИ остаётся IPv6/общий listener ([::]:<port>, голый <port>).
 is_ssh_socket_ipv6_risk() {
     local conf_path="${1:-${JUST1KNODE_SYSCTL_IPV6_CONF:-/etc/sysctl.d/99-disable-ipv6.conf}}"
     command -v systemctl >/dev/null 2>&1 || return 1
@@ -578,12 +578,17 @@ is_ssh_socket_ipv6_risk() {
     fi
     [[ $ipv6_disabled -eq 1 ]] || return 1
 
-    local listen_val="" cat_out="" has_ipv4_listen=0 line ls_val
+    local listen_val="" cat_out="" has_ipv4_listen=0 has_ipv6_listen=0 line ls_val tok
     listen_val="$(systemctl show ssh.socket --value -p Listen 2>/dev/null || true)"
     if [[ -n "$listen_val" ]]; then
-        if grep -Eq '(^|[[:space:]=])0\.0\.0\.0:[0-9]+' <<< "$listen_val"; then
-            has_ipv4_listen=1
-        fi
+        for tok in $listen_val; do
+            tok="${tok#*=}"
+            if [[ "$tok" =~ ^0\.0\.0\.0:[0-9]+$ ]]; then
+                has_ipv4_listen=1
+            elif [[ "$tok" =~ ^\[.*:.*\]:[0-9]+$ || "$tok" =~ ^[0-9]+$ ]]; then
+                has_ipv6_listen=1
+            fi
+        done
     else
         cat_out="$(systemctl cat ssh.socket 2>/dev/null || true)"
         if [[ -z "$cat_out" ]]; then
@@ -595,14 +600,17 @@ is_ssh_socket_ipv6_risk() {
                 ls_val="${ls_val%%[[:space:]]*}"
                 if [[ -z "$ls_val" ]]; then
                     has_ipv4_listen=0
+                    has_ipv6_listen=0
                 elif [[ "$ls_val" =~ ^0\.0\.0\.0:[0-9]+$ ]]; then
                     has_ipv4_listen=1
+                elif [[ "$ls_val" =~ ^\[.*:.*\]:[0-9]+$ || "$ls_val" =~ ^[0-9]+$ ]]; then
+                    has_ipv6_listen=1
                 fi
             fi
         done <<< "$cat_out"
     fi
 
-    [[ $has_ipv4_listen -eq 0 ]]
+    [[ $has_ipv4_listen -eq 0 || $has_ipv6_listen -eq 1 ]]
 }
 
 # Определение всех активных портов демона SSH (Zero-Lockout стандарт)
