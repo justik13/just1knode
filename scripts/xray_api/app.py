@@ -700,13 +700,11 @@ _RESTORE_FAILURE_COOLDOWN_SEC = 60.0
 
 def _active_services_for_entry(meta: Dict[str, Any]) -> List[str]:
     """Return canonicalized active service namespaces for a stored client entry."""
-    if meta.get("tombstone", False):
-        return []
     service_states = meta.get("service_states")
     if isinstance(service_states, dict) and service_states:
         active: List[str] = []
         for s, st in service_states.items():
-            if s and isinstance(st, dict) and st.get("is_active") is True and not st.get("tombstone", False):
+            if s and isinstance(st, dict) and st.get("is_active") is True:
                 canon = resolve_effective_service(str(s))
                 if canon not in active:
                     active.append(canon)
@@ -741,7 +739,7 @@ _INVENTORY_INACTIVE_LOOKBACK_SEC = 48 * 3600.0
 
 
 def _should_include_in_inventory(meta: Dict[str, Any], eff_service: Optional[str]) -> bool:
-    """Include active entries plus recent inactive/tombstoned service entries for residual cleanup."""
+    """Include active entries plus recent inactive service entries for residual cleanup."""
     if _is_entry_active_for_service(meta, eff_service):
         return True
     if eff_service is not None:
@@ -2376,25 +2374,20 @@ def _sync_client_cached_lookup_sync(
             entries = client_store.load_client_entries()
             stored_entry = entries.get(client_uuid)
             if isinstance(stored_entry, dict):
-                top_tombstone = bool(stored_entry.get("tombstone", False))
                 raw_svc_states = stored_entry.get("service_states")
                 if isinstance(raw_svc_states, dict):
                     svc_state = _lookup_service_state(raw_svc_states, effective_svc)
                     if isinstance(svc_state, dict):
-                        stored_tombstone = top_tombstone or bool(svc_state.get("tombstone", False))
                         stored_ver = svc_state.get("version")
                         stored_active = svc_state.get("is_active")
                     else:
-                        stored_tombstone = top_tombstone if not raw_svc_states else False
                         stored_ver = None
                         stored_active = None
                 else:
-                    stored_tombstone = top_tombstone
                     stored_ver = stored_entry.get("version")
                     stored_active = stored_entry.get("is_active")
                 if (
-                    stored_tombstone
-                    or (
+                    (
                         req.version is not None
                         and stored_ver is not None
                         and stored_ver > req.version
@@ -2403,9 +2396,8 @@ def _sync_client_cached_lookup_sync(
                     or (want_active and stored_active is not True)
                 ):
                     logger.info(
-                        "Cached idempotent op for key %s invalidated by client_store (tombstone=%s, stored_ver=%s, req_ver=%s, stored_active=%s)",
+                        "Cached idempotent op for key %s invalidated by client_store (stored_ver=%s, req_ver=%s, stored_active=%s)",
                         req.idempotency_key,
-                        stored_tombstone,
                         stored_ver,
                         req.version,
                         stored_active,
@@ -2605,16 +2597,14 @@ def _batch_sync_clients_sync(
                 )
                 eff_svc = resolve_effective_service(item.service)
                 if isinstance(sync_res, dict) and sync_res.get("result") == "already_newer":
-                    node_tombstone = bool(sync_res.get("tombstone", False))
                     node_state = sync_res.get("state")
                     node_all_verified = bool(sync_res.get("all_inbounds_verified", True))
                     if (
-                        (node_tombstone and desired_state == "active")
-                        or (node_state != desired_state)
+                        (node_state != desired_state)
                         or not node_all_verified
                     ):
                         failed[clean_uuid] = (
-                            f"already_newer: node state={node_state} tombstone={node_tombstone} "
+                            f"already_newer: node state={node_state} "
                             f"all_inbounds_verified={node_all_verified} "
                             f"version={sync_res.get('version')}"
                         )
@@ -2665,24 +2655,17 @@ def _batch_sync_clients_sync(
                     for c_uid, is_act, ver, em, svc, _init_st in pending_mutations:
                         disk_entry = entries.get(c_uid)
                         if isinstance(disk_entry, dict):
-                            top_tomb = bool(disk_entry.get("tombstone", False))
                             svc_key = client_store.canonicalize_service(svc)
                             svc_states = disk_entry.get("service_states")
                             if isinstance(svc_states, dict):
                                 disk_svc = _lookup_service_state(svc_states, svc_key)
                                 if isinstance(disk_svc, dict):
-                                    disk_tomb = top_tomb or bool(disk_svc.get("tombstone", False))
                                     disk_ver = disk_svc.get("version")
                                 else:
-                                    disk_tomb = top_tomb if not svc_states else False
-                                    disk_ver = disk_entry.get("version") if (not svc_states and top_tomb) else None
+                                    disk_ver = None
                             else:
-                                disk_tomb = top_tomb
                                 disk_ver = disk_entry.get("version")
-                            if (
-                                (disk_tomb and (ver is None or disk_ver is None or ver <= disk_ver))
-                                or (ver is not None and disk_ver is not None and disk_ver > ver)
-                            ):
+                            if ver is not None and disk_ver is not None and disk_ver > ver:
                                 continue
                         client_store._mutate_entry(
                             entries, c_uid, active=is_act, version=ver, email=em, service=svc
@@ -2834,30 +2817,18 @@ def _sync_client_unlocked_sync(
 
     if req.version is not None:
         if curr_entry:
-            top_tombstone = bool(curr_entry.get("tombstone", False))
             service_states = curr_entry.get("service_states")
             if isinstance(service_states, dict):
                 svc_meta = _lookup_service_state(service_states, effective_service)
                 if isinstance(svc_meta, dict):
                     curr_ver = svc_meta.get("version")
-                    is_tombstone = top_tombstone or bool(svc_meta.get("tombstone", False))
-                    curr_state = (
-                        "disabled"
-                        if is_tombstone
-                        else ("active" if svc_meta.get("is_active") else "disabled")
-                    )
+                    curr_state = "active" if svc_meta.get("is_active") else "disabled"
                 else:
-                    curr_ver = curr_entry.get("version") if (not service_states and top_tombstone) else None
-                    is_tombstone = top_tombstone if not service_states else False
+                    curr_ver = None
                     curr_state = "disabled"
             else:
                 curr_ver = curr_entry.get("version")
-                is_tombstone = top_tombstone
-                curr_state = (
-                    "disabled"
-                    if is_tombstone
-                    else ("active" if curr_entry.get("is_active") else "disabled")
-                )
+                curr_state = "active" if curr_entry.get("is_active") else "disabled"
 
             # Idempotent retry: exact same version and same desired_state already applied!
             if curr_ver is not None and req.version == curr_ver and curr_state == desired_state:
@@ -2914,22 +2885,18 @@ def _sync_client_unlocked_sync(
                 )
 
             # Strict Monotonic Version Fencing (prevents delayed stale requests from reactivating revoked clients)
-            if (is_tombstone and (curr_ver is None or req.version <= curr_ver)) or (
-                curr_ver is not None
-                and (
-                    req.version < curr_ver
-                    or (req.version == curr_ver and desired_state != curr_state)
-                )
+            if curr_ver is not None and (
+                req.version < curr_ver
+                or (req.version == curr_ver and desired_state != curr_state)
             ):
                 logger.warning(
-                    "Stale or conflicting sync request for %s (%s): incoming version %d <= stored version %s (curr_state=%s, desired_state=%s, tombstone=%s). Fencing.",
+                    "Stale or conflicting sync request for %s (%s): incoming version %d <= stored version %s (curr_state=%s, desired_state=%s). Fencing.",
                     _mask_uuid(client_uuid),
                     effective_service,
                     req.version,
                     curr_ver,
                     curr_state,
                     desired_state,
-                    is_tombstone,
                 )
                 verified_inbounds: List[str] = []
                 for tag in target_inbounds:
@@ -2941,7 +2908,7 @@ def _sync_client_unlocked_sync(
                             explicit_email=req.email,
                             stored_entry=curr_entry,
                         )
-                        if curr_state == "active" and not is_tombstone:
+                        if curr_state == "active":
                             if grpc_client.probe_user_presence(tag, client_uuid, email=em):
                                 verified_inbounds.append(tag)
                         else:
@@ -2961,7 +2928,6 @@ def _sync_client_unlocked_sync(
                     "verified_inbounds": verified_inbounds,
                     "all_inbounds_verified": all_verified,
                     "fenced": True,
-                    "tombstone": is_tombstone,
                     "inbounds": target_inbounds,
                 }
 
@@ -3161,8 +3127,6 @@ def _inventory_entry_version(
             svc_meta = _lookup_service_state(service_states, eff_service)
             if isinstance(svc_meta, dict):
                 raw_ver = svc_meta.get("version")
-            elif not service_states and bool(stored_entry.get("tombstone", False)):
-                raw_ver = stored_entry.get("version")
         elif (
             stored_entry.get("service")
             and client_store.canonicalize_service(str(stored_entry.get("service"))) == eff_service

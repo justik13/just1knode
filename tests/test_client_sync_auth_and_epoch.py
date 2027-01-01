@@ -156,7 +156,7 @@ async def _exercise_sync_client(
         await app.sync_client(req_conflict, True)
     assert exc_conf.value.status_code == 409
 
-    # 3. Disable v6 -> tombstone, then stale v5 active is fenced with already_newer
+    # 3. Disable v6 -> disabled, then stale v5 active is fenced with already_newer
     res_dis = await app.sync_client(
         app.ClientSyncRequest(
             client_id=uid,
