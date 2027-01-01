@@ -79,7 +79,7 @@ API_KEY = os.getenv("XRAY_API_KEY", "")
 GRPC_HOST = os.getenv("XRAY_GRPC_HOST", "127.0.0.1")
 GRPC_PORT = int(os.getenv("XRAY_GRPC_PORT", "10085"))
 XRAY_CONFIG_PATH = Path(os.getenv("XRAY_CONFIG_PATH", "/usr/local/etc/xray/config.json"))
-CLIENTS_FILE_PATH = Path(os.getenv("CLIENTS_FILE_PATH", "/etc/just1knode/clients.json"))
+CLIENTS_FILE_PATH = Path(os.getenv("CLIENTS_FILE_PATH", "/etc/just1knode/api/clients.json"))
 STATE_FILE_PATH = Path(os.getenv("STATE_FILE_PATH", "/etc/just1knode/state.json"))
 
 
@@ -1776,6 +1776,7 @@ def get_node_state_metadata() -> Dict[str, Any]:
             fd = os.open(STATE_FILE_PATH, open_flags)
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.close(fd)
                     return {}
             except Exception:
                 os.close(fd)
@@ -2573,7 +2574,7 @@ def _batch_sync_clients_sync(
     failed: Dict[str, str] = {}
     pending_mutations: List[tuple[str, bool, Optional[int], Optional[str], str, Dict[str, str]]] = []
     pending_idempotency: List[tuple[str, Dict[str, Any]]] = []
-    seen_batch_idem: Dict[str, tuple[str, str]] = {}
+    seen_batch_idem: Dict[str, tuple[str, str, str, Optional[int]]] = {}
     try:
         preloaded_entries = client_store.load_client_entries()
     except Exception as exc:
@@ -2621,11 +2622,13 @@ def _batch_sync_clients_sync(
                     )
                     else "disabled"
                 )
+                eff_svc = resolve_effective_service(item.service)
                 item_idem_key = getattr(item, "idempotency_key", None)
+                idem_sig = (clean_uuid, desired_state, eff_svc, item.version)
                 if item_idem_key:
                     prev_batch = seen_batch_idem.get(item_idem_key)
                     if prev_batch is not None:
-                        if prev_batch != (clean_uuid, desired_state):
+                        if prev_batch != idem_sig:
                             failed[clean_uuid] = f"Idempotency key '{item_idem_key}' reused within batch with different parameters"
                         else:
                             succeeded.append(clean_uuid)
@@ -2633,10 +2636,9 @@ def _batch_sync_clients_sync(
                     if item_idem_key in completed_idempotent_ops:
                         cached_idem = _sync_client_cached_lookup_sync(item, clean_uuid, desired_state)
                         if cached_idem is not None:
-                            seen_batch_idem[item_idem_key] = (clean_uuid, desired_state)
+                            seen_batch_idem[item_idem_key] = idem_sig
                             succeeded.append(clean_uuid)
                             continue
-                    seen_batch_idem[item_idem_key] = (clean_uuid, desired_state)
                 sync_res = _sync_client_unlocked_sync(
                     item,
                     clean_uuid,
@@ -2644,7 +2646,6 @@ def _batch_sync_clients_sync(
                     persist_to_store=False,
                     preloaded_entries=working_entries,
                 )
-                eff_svc = resolve_effective_service(item.service)
                 if isinstance(sync_res, dict) and sync_res.get("result") == "already_newer":
                     node_state = sync_res.get("state")
                     node_all_verified = bool(sync_res.get("all_inbounds_verified", True))
@@ -2658,10 +2659,13 @@ def _batch_sync_clients_sync(
                             f"version={sync_res.get('version')}"
                         )
                     else:
+                        if item_idem_key:
+                            seen_batch_idem[item_idem_key] = idem_sig
                         succeeded.append(clean_uuid)
                 elif isinstance(sync_res, dict) and sync_res.get("idempotent") is True:
-                    if getattr(item, "idempotency_key", None):
-                        pending_idempotency.append((item.idempotency_key, sync_res))
+                    if item_idem_key:
+                        seen_batch_idem[item_idem_key] = idem_sig
+                        pending_idempotency.append((item_idem_key, sync_res))
                     succeeded.append(clean_uuid)
                 else:
                     init_states = (
@@ -2687,8 +2691,10 @@ def _batch_sync_clients_sync(
                             init_states if isinstance(init_states, dict) else {},
                         )
                     )
-                    if getattr(item, "idempotency_key", None) and isinstance(sync_res, dict):
-                        pending_idempotency.append((item.idempotency_key, sync_res))
+                    if item_idem_key:
+                        seen_batch_idem[item_idem_key] = idem_sig
+                        if isinstance(sync_res, dict):
+                            pending_idempotency.append((item_idem_key, sync_res))
                     succeeded.append(clean_uuid)
             except HTTPException as exc:
                 failed[clean_uuid or str(item.uuid)] = str(exc.detail)

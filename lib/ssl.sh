@@ -149,21 +149,22 @@ if [[ -d "$XRAY_TLS_DIR" ]]; then
         if [[ -d "$live_dir" && -f "$live_dir/fullchain.pem" && -f "$live_dir/privkey.pem" ]]; then
             dom=$(basename "$live_dir")
             install -m 644 "$live_dir/fullchain.pem" "$XRAY_TLS_DIR/${dom}_fullchain.pem" 2>/dev/null || true
-            install -m 640 "$live_dir/privkey.pem" "$XRAY_TLS_DIR/${dom}_privkey.pem" 2>/dev/null || true
+            install -m 600 "$live_dir/privkey.pem" "$XRAY_TLS_DIR/${dom}_privkey.pem" 2>/dev/null || true
             if [[ -n "$PRIMARY_DOMAIN" && "$dom" == "$PRIMARY_DOMAIN" ]] || [[ -z "$PRIMARY_DOMAIN" && ! -f "$XRAY_TLS_DIR/fullchain.pem" ]]; then
                 install -m 644 "$live_dir/fullchain.pem" "$XRAY_TLS_DIR/fullchain.pem" 2>/dev/null || cp -f "$live_dir/fullchain.pem" "$XRAY_TLS_DIR/fullchain.pem"
-                install -m 640 "$live_dir/privkey.pem" "$XRAY_TLS_DIR/privkey.pem" 2>/dev/null || cp -f "$live_dir/privkey.pem" "$XRAY_TLS_DIR/privkey.pem"
+                install -m 600 "$live_dir/privkey.pem" "$XRAY_TLS_DIR/privkey.pem" 2>/dev/null || (umask 077 && cp -f "$live_dir/privkey.pem" "$XRAY_TLS_DIR/privkey.pem")
             fi
         fi
     done
+    find "$XRAY_TLS_DIR" -maxdepth 1 -type l -delete 2>/dev/null || true
+    find "$XRAY_TLS_DIR" -maxdepth 1 -type f -name "*privkey.pem" -exec chown root:root {} + -exec chmod 600 {} + 2>/dev/null || true
     if getent group xrayapi >/dev/null 2>&1; then
-        chown -Rh root:xrayapi "$XRAY_TLS_DIR" 2>/dev/null || true
+        chown -h root:xrayapi "$XRAY_TLS_DIR" 2>/dev/null || true
         chmod 750 "$XRAY_TLS_DIR" 2>/dev/null || true
-        find "$XRAY_TLS_DIR" -maxdepth 1 -type l -delete 2>/dev/null || true
-        find "$XRAY_TLS_DIR" -maxdepth 1 -type f -name "*privkey.pem" -exec chown root:root {} + -exec chmod 600 {} + 2>/dev/null || true
-        find "$XRAY_TLS_DIR" -maxdepth 1 -type f -name "*fullchain.pem" -exec chmod 644 {} + 2>/dev/null || true
+        find "$XRAY_TLS_DIR" -maxdepth 1 -type f -name "*fullchain.pem" -exec chown root:xrayapi {} + -exec chmod 644 {} + 2>/dev/null || true
     else
         chmod 750 "$XRAY_TLS_DIR" 2>/dev/null || true
+        find "$XRAY_TLS_DIR" -maxdepth 1 -type f -name "*fullchain.pem" -exec chmod 644 {} + 2>/dev/null || true
     fi
 fi
 

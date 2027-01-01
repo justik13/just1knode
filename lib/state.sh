@@ -9,6 +9,30 @@ STATE_FILE="${STATE_FILE:-${STATE_DIR}/state.json}"
 CLIENTS_FILE="${CLIENTS_FILE:-${API_STATE_DIR}/clients.json}"
 LINKS_FILE="${LINKS_FILE:-${API_STATE_DIR}/links.json}"
 
+_migrate_legacy_api_state_files() {
+    local state_dir="${1:-${STATE_DIR:-/etc/just1knode}}"
+    local api_state_dir="${2:-${API_STATE_DIR:-${state_dir}/api}}"
+    local force_all="${3:-0}"
+    local _mig _src _dst
+    for _mig in clients.json links.json .apply_pending bot_status.json idempotency.db idempotency.db-wal idempotency.db-shm; do
+        _src="${state_dir}/${_mig}"
+        _dst="${api_state_dir}/${_mig}"
+        if [[ "$force_all" != "1" ]]; then
+            if [[ "$_mig" == "links.json" && "${LINKS_FILE:-}" == "$_src" ]]; then
+                continue
+            fi
+            if [[ "$_mig" == "clients.json" && "${CLIENTS_FILE:-}" == "$_src" ]]; then
+                continue
+            fi
+        fi
+        if [[ -L "$_src" ]]; then
+            rm -f "$_src" 2>/dev/null || true
+        elif [[ -f "$_src" && ! -e "$_dst" ]]; then
+            mv -n "$_src" "$_dst" 2>/dev/null || true
+        fi
+    done
+}
+
 init_state_dir() {
     mkdir -p "$STATE_DIR" "$API_STATE_DIR"
     chown root:xrayapi "$STATE_DIR" "$API_STATE_DIR" 2>/dev/null || true
@@ -17,22 +41,7 @@ init_state_dir() {
     chmod 2770 "$API_STATE_DIR" 2>/dev/null || true
 
     # One-time safe migration of legacy xrayapi-writable files into API_STATE_DIR
-    local _mig _src _dst
-    for _mig in clients.json links.json .apply_pending bot_status.json idempotency.db idempotency.db-wal idempotency.db-shm; do
-        _src="${STATE_DIR}/${_mig}"
-        _dst="${API_STATE_DIR}/${_mig}"
-        if [[ "$_mig" == "links.json" && "$LINKS_FILE" == "$_src" ]]; then
-            continue
-        fi
-        if [[ "$_mig" == "clients.json" && "$CLIENTS_FILE" == "$_src" ]]; then
-            continue
-        fi
-        if [[ -L "$_src" ]]; then
-            rm -f "$_src" 2>/dev/null || true
-        elif [[ -f "$_src" && ! -e "$_dst" ]]; then
-            mv -n "$_src" "$_dst" 2>/dev/null || true
-        fi
-    done
+    _migrate_legacy_api_state_files "$STATE_DIR" "$API_STATE_DIR" "0"
 
     for f in "$STATE_FILE" "$CLIENTS_FILE" "$LINKS_FILE"; do
         if [[ -L "$f" ]]; then
@@ -390,7 +399,7 @@ except Exception:
 save_links_json() {
     local payload_json="$1"
     init_state_dir
-    local lf="${LINKS_FILE:-${STATE_DIR}/links.json}"
+    local lf="${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR}/api}/links.json}"
     python3 -c '
 import json, os, sys, tempfile
 try:

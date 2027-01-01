@@ -1056,6 +1056,16 @@ check_antiabuse_rules() {
         iptables -C JUST1KNODE-ANTIABUSE -p tcp -m string --string "/announce?info_hash=" --algo bm -j DROP 2>/dev/null || missing=$((missing + 1))
     fi
 
+    if command -v ip6tables >/dev/null 2>&1; then
+        local _ipv6_disabled="0"
+        [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && _ipv6_disabled="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
+        if [[ "$_ipv6_disabled" != "1" ]]; then
+            ip6tables -L JUST1KNODE-ANTIABUSE >/dev/null 2>&1 || missing=$((missing + 1))
+            ip6tables -C FORWARD -j JUST1KNODE-ANTIABUSE 2>/dev/null || missing=$((missing + 1))
+            ip6tables -C OUTPUT -j JUST1KNODE-ANTIABUSE 2>/dev/null || missing=$((missing + 1))
+        fi
+    fi
+
     [[ $missing -eq 0 ]]
 }
 
@@ -1172,6 +1182,12 @@ _iptables_delete_all() {
     done
 }
 
+_ip6tables_delete_all() {
+    while ip6tables -C "$@" 2>/dev/null; do
+        ip6tables -D "$@" 2>/dev/null || break
+    done
+}
+
 remove_antiabuse_protection() {
     log "Очистка правил сетевой защиты Anti-Abuse..."
     _iptables_delete_all FORWARD -j JUST1KNODE-ANTIABUSE
@@ -1183,6 +1199,15 @@ remove_antiabuse_protection() {
     if iptables -L JUST1KNODE-ANTIABUSE >/dev/null 2>&1; then
         iptables -F JUST1KNODE-ANTIABUSE 2>/dev/null || true
         iptables -X JUST1KNODE-ANTIABUSE 2>/dev/null || true
+    fi
+
+    if command -v ip6tables >/dev/null 2>&1; then
+        _ip6tables_delete_all FORWARD -j JUST1KNODE-ANTIABUSE
+        _ip6tables_delete_all OUTPUT -j JUST1KNODE-ANTIABUSE
+        if ip6tables -L JUST1KNODE-ANTIABUSE >/dev/null 2>&1; then
+            ip6tables -F JUST1KNODE-ANTIABUSE 2>/dev/null || true
+            ip6tables -X JUST1KNODE-ANTIABUSE 2>/dev/null || true
+        fi
     fi
 
     if [[ -f /etc/ufw/after.init ]] && grep -Fq "# START JUST1KNODE ANTI-ABUSE HOOK" /etc/ufw/after.init 2>/dev/null; then

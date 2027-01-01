@@ -824,6 +824,7 @@ update_node_post() {
     check_root
     acquire_just1knode_lock
     trap release_just1knode_lock RETURN EXIT
+    init_state_dir
 
     info "4/4. Самодиагностика, авто-конфигурация и проверка сетевых политик..."
     if declare -F load_all_transport_modules >/dev/null 2>&1; then

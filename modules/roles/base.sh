@@ -531,6 +531,11 @@ PYEOF
                 rm -f "$running_file" 2>/dev/null || true
             fi
             mv -f "$pending_file" "$running_file" 2>/dev/null || true
+            if [[ -f "$running_file" && ! -L "$running_file" ]]; then
+                chown -h root:xrayapi "$running_file" 2>/dev/null || true
+                chmod 644 "$running_file" 2>/dev/null || true
+                touch -h "$running_file" 2>/dev/null || touch "$running_file" 2>/dev/null || true
+            fi
         fi
 
         rc=0
