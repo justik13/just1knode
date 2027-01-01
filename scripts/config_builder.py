@@ -506,6 +506,8 @@ def build_ru_hub_nginx(
     cidr_lines: list[str] = []
     seen_cidr: set[str] = set()
     cdn_only_cidrs: list[str] = []
+    yandex_only_cidrs: list[str] = []
+    seen_yandex_cidr: set[str] = set()
     if has_vless_tls:
         seen_cidr.add("127.0.0.1")
         cidr_lines.append("    set_real_ip_from 127.0.0.1;")
@@ -518,6 +520,9 @@ def build_ru_hub_nginx(
         else:
             use_xri = True
         for cidr in sp.get("cidrs", []):
+            if ck == "cdn_yandex" and cidr not in seen_yandex_cidr:
+                seen_yandex_cidr.add(cidr)
+                yandex_only_cidrs.append(cidr)
             if cidr not in seen_cidr:
                 seen_cidr.add(cidr)
                 cdn_only_cidrs.append(cidr)
@@ -540,22 +545,38 @@ def build_ru_hub_nginx(
         "}\n\n"
     )
     if bot_domain:
-        geo_map_block += (
-            "map $http_x_forwarded_for_y $just1k_yff_ip {\n"
-            '    "~(?:^|[,\\s])([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:.]*)\\s*$" $1;\n'
-            '    default "";\n'
-            "}\n\n"
-            'map "${just1k_is_trusted_cdn_peer}:${just1k_yff_ip}" $just1k_sub_client_ip {\n'
-            '    "~^1:(.+)$" $1;\n'
-            '    "~^1:$"     $remote_addr;\n'
-            f"    default     {geo_peer_var};\n"
-            "}\n\n"
-            'map "${just1k_is_trusted_cdn_peer}:${just1k_yff_ip}" $just1k_sub_xff {\n'
-            f'    "~^1:(.+)$" "$1, {geo_peer_var}";\n'
-            f'    "~^1:$"     "$remote_addr, {geo_peer_var}";\n'
-            f"    default     {geo_peer_var};\n"
-            "}\n\n"
-        )
+        if yandex_only_cidrs:
+            yandex_geo_entries = ["    default 0;"] + [f"    {cidr} 1;" for cidr in yandex_only_cidrs]
+            geo_map_block += (
+                f"geo {geo_peer_var} $just1k_is_yandex_cdn_peer {{\n"
+                + "\n".join(yandex_geo_entries) + "\n"
+                "}\n\n"
+                "map $http_x_forwarded_for_y $just1k_yff_ip {\n"
+                '    "~(?:,|\\s|^)([0-9]{1,3}(?:\\.[0-9]{1,3}){3}|(?=[0-9a-fA-F:.]{0,44}:)[0-9a-fA-F:.]{2,45})\\s*$" $1;\n'
+                '    default "";\n'
+                "}\n\n"
+                'map "${just1k_is_trusted_cdn_peer}:${just1k_is_yandex_cdn_peer}:${just1k_yff_ip}" $just1k_sub_client_ip {\n'
+                '    "~^1:1:(.+)$" $1;\n'
+                '    "~^1:"        $remote_addr;\n'
+                f"    default       {geo_peer_var};\n"
+                "}\n\n"
+                'map "${just1k_is_trusted_cdn_peer}:${just1k_is_yandex_cdn_peer}:${just1k_yff_ip}" $just1k_sub_xff {\n'
+                f'    "~^1:1:(.+)$" "$1, {geo_peer_var}";\n'
+                f'    "~^1:"        "$remote_addr, {geo_peer_var}";\n'
+                f"    default       {geo_peer_var};\n"
+                "}\n\n"
+            )
+        else:
+            geo_map_block += (
+                "map $just1k_is_trusted_cdn_peer $just1k_sub_client_ip {\n"
+                "    1       $remote_addr;\n"
+                f"    default {geo_peer_var};\n"
+                "}\n\n"
+                "map $just1k_is_trusted_cdn_peer $just1k_sub_xff {\n"
+                f'    1       "$remote_addr, {geo_peer_var}";\n'
+                f"    default {geo_peer_var};\n"
+                "}\n\n"
+            )
 
     loc_blocks: list[str] = []
     if bot_domain:
