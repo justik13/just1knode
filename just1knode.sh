@@ -993,58 +993,58 @@ run_doctor() {
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
         log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
         local bridge_probe_res
-        bridge_probe_res=$(python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
+        bridge_probe_res=$(LINKS_JSON="$(read_links_json)" python3 - "$role" <<'PYEOF' 2>/dev/null || true
 import json, os, socket, ssl, sys, time
-links_path = sys.argv[1]
-node_role = sys.argv[2] if len(sys.argv) > 2 else ""
+node_role = sys.argv[1] if len(sys.argv) > 1 else ""
 targets = []
 reverse_ru_bridges = []
-if os.path.exists(links_path):
-    try:
-        links = json.load(open(links_path, encoding="utf-8"))
-        if node_role == "ru_hub":
-            link_groups = [
-                ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
-                ("bi", ((links.get("bi") or {}).get("bridges") if isinstance(links.get("bi"), dict) else None)),
-            ]
-        else:
-            link_groups = [
-                ("exit_nodes", links.get("exit_nodes")),
-                ("reverse_targets", links.get("reverse_targets")),
-            ]
-        seen_link_keys = set()
-        seen_rev_keys = set()
-        for bucket, items in link_groups:
-            for item in (items or []):
-                if not isinstance(item, dict) or not item.get("ip"):
-                    continue
-                ip = str(item["ip"]).strip()
-                port = int(item.get("port") or 443)
-                sni = str(item.get("sni") or "").strip()
-                if node_role == "ru_hub" and str(item.get("direction") or "").strip().lower() == "reverse":
-                    rk = (ip, sni)
-                    if rk not in seen_rev_keys:
-                        seen_rev_keys.add(rk)
-                        reverse_ru_bridges.append((
-                            item.get("name") or item.get("code") or bucket,
-                            item.get("code") or bucket,
-                            ip,
-                            port,
-                        ))
-                    continue
-                k_tp = (ip, port, sni)
-                if k_tp in seen_link_keys:
-                    continue
-                seen_link_keys.add(k_tp)
-                targets.append((
-                    item.get("name") or item.get("code") or bucket,
-                    item.get("code") or bucket,
-                    k_tp[0],
-                    k_tp[1],
-                    k_tp[2],
-                ))
-    except Exception:
-        pass
+try:
+    links = json.loads(os.environ.get("LINKS_JSON") or "{}")
+    if not isinstance(links, dict):
+        links = {}
+    if node_role == "ru_hub":
+        link_groups = [
+            ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
+            ("bi", ((links.get("bi") or {}).get("bridges") if isinstance(links.get("bi"), dict) else None)),
+        ]
+    else:
+        link_groups = [
+            ("exit_nodes", links.get("exit_nodes")),
+            ("reverse_targets", links.get("reverse_targets")),
+        ]
+    seen_link_keys = set()
+    seen_rev_keys = set()
+    for bucket, items in link_groups:
+        for item in (items or []):
+            if not isinstance(item, dict) or not item.get("ip"):
+                continue
+            ip = str(item["ip"]).strip()
+            port = int(item.get("port") or 443)
+            sni = str(item.get("sni") or "").strip()
+            if node_role == "ru_hub" and str(item.get("direction") or "").strip().lower() == "reverse":
+                rk = (ip, sni)
+                if rk not in seen_rev_keys:
+                    seen_rev_keys.add(rk)
+                    reverse_ru_bridges.append((
+                        item.get("name") or item.get("code") or bucket,
+                        item.get("code") or bucket,
+                        ip,
+                        port,
+                    ))
+                continue
+            k_tp = (ip, port, sni)
+            if k_tp in seen_link_keys:
+                continue
+            seen_link_keys.add(k_tp)
+            targets.append((
+                item.get("name") or item.get("code") or bucket,
+                item.get("code") or bucket,
+                k_tp[0],
+                k_tp[1],
+                k_tp[2],
+            ))
+except Exception:
+    pass
 for name, code, ip, port in reverse_ru_bridges:
     print(f"REV\t{name}\t{code}\t{ip}\t{port}\treverse")
 ssl_ctx = ssl.create_default_context()

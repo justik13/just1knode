@@ -33,11 +33,10 @@ _exit_node_show_hub_whitelist() {
     echo -e "  ${DIM:-}Порт 443 на Выходной НОДе закрыт от внешнего мира (Zero-Trust).${NC}"
     echo -e "  ${DIM:-}Разрешённые IP синхронизируются админкой бота в links.json:${NC}\n"
 
-    python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF'
-import json, sys
+    LINKS_JSON="$(read_links_json)" python3 - <<'PYEOF'
+import json, os
 try:
-    with open(sys.argv[1], encoding="utf-8") as fp:
-        lk = json.load(fp)
+    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
 except Exception:
     lk = {}
 if not isinstance(lk, dict):
@@ -71,11 +70,10 @@ exit_node_menu() {
         domain="$(get_state_val "domain" "-")"
         abuse="$(get_state_val "abuse_protection" "disabled")"
         mod_cnt="$(count_enabled_modules)"
-        hubs_cnt="$(python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF' 2>/dev/null || echo "0"
-import json, sys
+        hubs_cnt="$(LINKS_JSON="$(read_links_json)" python3 - <<'PYEOF' 2>/dev/null || echo "0"
+import json, os
 try:
-    with open(sys.argv[1], encoding="utf-8") as fp:
-        lk = json.load(fp)
+    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
 except Exception:
     lk = {}
 if not isinstance(lk, dict):
