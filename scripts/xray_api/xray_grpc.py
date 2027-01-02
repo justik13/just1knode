@@ -1,6 +1,7 @@
 import logging
 import sys
 import threading
+import uuid as uuid_lib
 from contextlib import suppress
 from pathlib import Path
 from typing import Dict, Optional
@@ -156,11 +157,13 @@ class XrayGrpcClient:
                 self.close()
                 raise
 
-    def get_inbound_users(self, inbound_tag: str, email: Optional[str] = None) -> set[str]:
-        """Return set of user emails currently present in Xray memory via gRPC GetInboundUsers.
+    def get_inbound_user_entries(
+        self, inbound_tag: str, email: Optional[str] = None
+    ) -> list[tuple[str, str]]:
+        """Return (account_uuid_lower_or_empty, email) tuples from gRPC GetInboundUsers.
 
-        When email is omitted/empty, fetches all users in the inbound in a single RPC.
-        When email is provided, performs an O(1) lookup by email in Xray's MemoryValidator.
+        Decodes xray.proxy.vless.Account.id so derived :std users (uuid5(device_uuid, lc))
+        with email '<device_uuid>:<lc>:std' retain their real account UUID.
         """
         if proxyman_cmd is None or proxyman_grpc is None:
             raise RuntimeError("Protobuf modules not loaded")
@@ -172,11 +175,25 @@ class XrayGrpcClient:
             stub = proxyman_grpc.HandlerServiceStub(channel)
             try:
                 resp = stub.GetInboundUsers(req, timeout=self.timeout)
-                return {
-                    u.email.strip()
-                    for u in resp.users
-                    if u.email and u.email.strip()
-                }
+                entries: list[tuple[str, str]] = []
+                for u in resp.users:
+                    u_email = (u.email or "").strip()
+                    account_uuid = ""
+                    if (
+                        account_pb2 is not None
+                        and u.account.type == "xray.proxy.vless.Account"
+                        and u.account.value
+                    ):
+                        try:
+                            raw_id = account_pb2.Account.FromString(u.account.value).id.strip()
+                            if raw_id:
+                                account_uuid = str(uuid_lib.UUID(raw_id)).lower()
+                        except Exception:
+                            account_uuid = ""
+                    if not account_uuid and not u_email:
+                        continue
+                    entries.append((account_uuid, u_email))
+                return entries
             except grpc.RpcError as exc:
                 logger.error(
                     "GetInboundUsers(%s, email=%s) failed: %s",
@@ -186,6 +203,18 @@ class XrayGrpcClient:
                 )
                 self.close()
                 raise
+
+    def get_inbound_users(self, inbound_tag: str, email: Optional[str] = None) -> set[str]:
+        """Return set of user emails currently present in Xray memory via gRPC GetInboundUsers.
+
+        When email is omitted/empty, fetches all users in the inbound in a single RPC.
+        When email is provided, performs an O(1) lookup by email in Xray's MemoryValidator.
+        """
+        return {
+            em
+            for _uid, em in self.get_inbound_user_entries(inbound_tag, email=email)
+            if em
+        }
 
     def probe_user_presence(
         self, inbound_tag: str, user_id: str, email: Optional[str] = None
