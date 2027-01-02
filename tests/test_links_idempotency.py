@@ -276,7 +276,8 @@ def test_apply_v2_hub_defers_xray_restart_when_requested(tmp_path: Path) -> None
         defer_xray_restart=True,
     )
     assert "restart xray" not in calls
-    assert "reload nginx" in calls
+    assert "reload nginx" not in calls
+    assert "restart nginx" not in calls
     assert applied_hash_file.read_text(encoding="utf-8").strip() == old_hash
 
     # Simulate update_xray_core calling _write_applied_xray_hash after apply_v2_hub_configuration
@@ -294,6 +295,8 @@ def test_apply_v2_hub_defers_xray_restart_when_requested(tmp_path: Path) -> None
         post_apply_write_hash=new_hash,
     )
     assert "restart xray" not in calls_post
+    assert "reload nginx" not in calls_post
+    assert "restart nginx" not in calls_post
     assert applied_hash_file_post.read_text(encoding="utf-8").strip() == new_hash
 
     # Also verify standalone invocation (e.g., direct update_xray_core without prior apply_v2_hub_configuration).
