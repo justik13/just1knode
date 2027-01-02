@@ -23,7 +23,6 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, 
 
 from client_store import ClientStore, ClientStoreCorruptedError
 from epoch_manager import EpochManager
-from idempotency_store import DurableIdempotencyStore, _resolve_idempotency_db_path
 from node_state import (
     atomic_write_json as _ns_atomic_write_json,
     load_last_apply_dict as _ns_load_last_apply_dict,
@@ -232,52 +231,6 @@ def get_bot_status() -> Dict[str, Any]:
         except Exception:
             pass
     return {"connected": False, "last_seen_at": None, "bot_ip": ""}
-
-completed_idempotent_ops = DurableIdempotencyStore(_resolve_idempotency_db_path())
-
-# Concurrency locks for in-flight idempotent operations (prevents check-then-mutate races)
-_inflight_op_locks: Dict[str, asyncio.Lock] = {}
-_inflight_op_refcounts: Dict[str, int] = {}
-_inflight_master_lock = asyncio.Lock()
-
-
-class _InflightLock:
-    def __init__(self, key: str, lock: asyncio.Lock):
-        self.key = key
-        self.lock = lock
-
-    async def _release_ref(self) -> None:
-        async with _inflight_master_lock:
-            remaining = _inflight_op_refcounts.get(self.key, 1) - 1
-            if remaining <= 0:
-                _inflight_op_refcounts.pop(self.key, None)
-                if not self.lock.locked():
-                    _inflight_op_locks.pop(self.key, None)
-            else:
-                _inflight_op_refcounts[self.key] = remaining
-
-    async def __aenter__(self):
-        try:
-            await self.lock.acquire()
-        except BaseException:
-            await self._release_ref()
-            raise
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        try:
-            self.lock.release()
-        finally:
-            await asyncio.shield(self._release_ref())
-
-
-async def _get_inflight_op_lock(key: str) -> _InflightLock:
-    async with _inflight_master_lock:
-        if key not in _inflight_op_locks:
-            _inflight_op_locks[key] = asyncio.Lock()
-        _inflight_op_refcounts[key] = _inflight_op_refcounts.get(key, 0) + 1
-        return _InflightLock(key, _inflight_op_locks[key])
-
 
 def _mask_uuid(val: str) -> str:
     if not val or len(val) < 8:
@@ -634,10 +587,9 @@ def _xray_email_for_inbound(
 
 
 # Lock ordering (strict DAG, zero cycles):
-# op_lock (asyncio, "idem:*") -> _state_mutation_lock (asyncio)
-#   -> uuid_lock (asyncio, "uuid:*") -> _state_mutation_thread_lock (RLock)
+# _state_mutation_lock (asyncio) -> _state_mutation_thread_lock (RLock)
 #   -> _epoch_sync_lock (RLock) -> leaf locks (grpc_client._lock,
-#      client_store._file_lock, epoch_manager._lock_file, idempotency SQLite)
+#      client_store._file_lock, epoch_manager._lock_file)
 _state_mutation_thread_lock = threading.RLock()
 _epoch_sync_lock = threading.RLock()
 
@@ -650,7 +602,7 @@ def _get_mutation_executor() -> ThreadPoolExecutor:
     with _mutation_executor_lock:
         if _mutation_executor is None or getattr(_mutation_executor, "_shutdown", False):
             _mutation_executor = ThreadPoolExecutor(
-                max_workers=2,
+                max_workers=1,
                 thread_name_prefix="xray-mut",
             )
         return _mutation_executor
@@ -1312,18 +1264,8 @@ def _is_deterministic_local_probe_error(err: str | None) -> bool:
 
 def _is_disconnected_reverse_probe_error(err: str | None) -> bool:
     """Detect immediate stream drops emitted by Xray when a reverse outTag is not connected."""
-    if not err:
-        return False
-    return any(
-        marker in err
-        for marker in (
-            "No HTTP response",
-            "EOF occurred in violation of protocol",
-            "SSLEOFError",
-            "Unexpected EOF",
-            "Connection reset",
-            "Broken pipe",
-        )
+    return bool(err) and any(
+        marker in err for marker in ("No HTTP response", "EOF", "Connection reset", "Broken pipe")
     )
 
 
@@ -2392,180 +2334,17 @@ def _lookup_service_state(
     return None
 
 
-@_with_state_mutation_thread_lock
-def _sync_client_cached_lookup_sync(
-    req: ClientSyncRequest, client_uuid: str, desired_state: str
-) -> Optional[Dict[str, Any]]:
-    cached = completed_idempotent_ops.get(req.idempotency_key)
-    if cached is None:
-        return None
-    cached_epoch = cached.get("verified_epoch")
-    current_epoch = _resolve_current_epoch_sync()
-
-    effective_svc = resolve_effective_service(req.service)
-    client_id_matches = cached.get("client_id") == client_uuid
-    state_matches = cached.get("state") == desired_state
-    if not client_id_matches or not state_matches:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Idempotency key '{req.idempotency_key}' was previously used with different parameters",
-        )
-
-    version_matches = (req.version is None) or (cached.get("version") == req.version)
-    service_matches = cached.get("service") in (effective_svc, None) or req.service is None
-    epoch_valid = (
-        version_matches
-        and service_matches
-        and bool(cached_epoch)
-        and (cached_epoch == current_epoch)
-        and (not req.expected_node_epoch or cached_epoch == req.expected_node_epoch)
-    )
-
-    stored_entry: Optional[Dict[str, Any]] = None
-    want_active = desired_state == "active"
-
-    if epoch_valid:
-        try:
-            entries = client_store.load_client_entries()
-            stored_entry = entries.get(client_uuid)
-            if isinstance(stored_entry, dict):
-                raw_svc_states = stored_entry.get("service_states")
-                if isinstance(raw_svc_states, dict):
-                    svc_state = _lookup_service_state(raw_svc_states, effective_svc)
-                    if isinstance(svc_state, dict):
-                        stored_ver = svc_state.get("version")
-                        stored_active = svc_state.get("is_active")
-                    else:
-                        stored_ver = None
-                        stored_active = None
-                else:
-                    stored_ver = stored_entry.get("version")
-                    stored_active = stored_entry.get("is_active")
-                if (
-                    (
-                        req.version is not None
-                        and stored_ver is not None
-                        and stored_ver > req.version
-                    )
-                    or (stored_active is not None and bool(stored_active) != want_active)
-                    or (want_active and stored_active is not True)
-                ):
-                    logger.info(
-                        "Cached idempotent op for key %s invalidated by client_store (stored_ver=%s, req_ver=%s, stored_active=%s)",
-                        req.idempotency_key,
-                        stored_ver,
-                        req.version,
-                        stored_active,
-                    )
-                    epoch_valid = False
-            elif want_active:
-                logger.info(
-                    "Cached idempotent op for key %s invalidated: client %s missing from client_store",
-                    req.idempotency_key,
-                    _mask_uuid(client_uuid),
-                )
-                epoch_valid = False
-        except Exception as e:
-            logger.warning("Could not verify client_store for cached key %s: %s", req.idempotency_key, e)
-            epoch_valid = False
-
-    if epoch_valid:
-        node_meta = get_node_state_metadata()
-        node_role = str(node_meta.get("role") or "").strip().lower()
-        if node_role not in ("eu_hub", "exit_node"):
-            active_users_epoch = getattr(grpc_client, "_active_users_epoch", _UNSET)
-            target_inbounds = get_target_inbounds(service=effective_svc)
-            if active_users_epoch is not _UNSET and active_users_epoch != current_epoch:
-                logger.info(
-                    "Cached idempotent op for key %s invalidated: Xray RAM epoch %s != current %s",
-                    req.idempotency_key,
-                    active_users_epoch,
-                    current_epoch,
-                )
-                epoch_valid = False
-            elif not target_inbounds:
-                logger.info(
-                    "Cached idempotent op for key %s invalidated: no managed target inbounds for service %s",
-                    req.idempotency_key,
-                    effective_svc,
-                )
-                epoch_valid = False
-            else:
-                req_email = getattr(req, "email", None)
-                inbounds_healthy = True
-                for tag in target_inbounds:
-                    try:
-                        em = _xray_email_for_inbound(
-                            client_uuid,
-                            tag,
-                            effective_svc,
-                            explicit_email=req_email,
-                            stored_entry=stored_entry,
-                        )
-                        if want_active:
-                            if not grpc_client.probe_user_presence(tag, client_uuid, email=em):
-                                inbounds_healthy = False
-                                break
-                        else:
-                            if not grpc_client.verify_user_absent(tag, client_uuid, email=em):
-                                inbounds_healthy = False
-                                break
-                    except Exception as e:
-                        logger.warning(
-                            "Could not verify Xray RAM state for cached key %s on inbound %s: %s",
-                            req.idempotency_key,
-                            tag,
-                            e,
-                        )
-                        inbounds_healthy = False
-                        break
-                if not inbounds_healthy:
-                    logger.info(
-                        "Cached idempotent op for key %s (%s) drifted from Xray RAM for state %s across %s. Evicting and re-executing.",
-                        req.idempotency_key,
-                        _mask_uuid(client_uuid),
-                        desired_state,
-                        target_inbounds,
-                    )
-                    epoch_valid = False
-
-    if epoch_valid:
-        logger.info("Returning cached durable operation for key %s", req.idempotency_key)
-        return {**cached, "idempotent": True}
-    logger.info(
-        "Stale or mismatched cached operation for key %s (cached epoch %s, current %s, expected %s). Evicting and re-executing.",
-        req.idempotency_key,
-        cached_epoch,
-        current_epoch,
-        req.expected_node_epoch,
-    )
-    if current_epoch is not None:
-        completed_idempotent_ops.pop(req.idempotency_key, None)
-    return None
-
-
 @app.post("/v1/clients/sync")
 async def sync_client(req: ClientSyncRequest, _: bool = Depends(verify_api_key)) -> Dict[str, Any]:
     """
     Brings client's status across all inbounds to the desired state with two-phase epoch fencing,
-    durable idempotency, and read-after-write postcondition verification.
+    monotonic version fencing, and read-after-write postcondition verification.
     """
     client_uuid = req.client_id
     if not client_uuid:
         raise HTTPException(status_code=422, detail="client_id is required")
 
     desired_state = req.desired_state or "active"
-
-    # Durable idempotency check with concurrency serialization
-    if req.idempotency_key:
-        op_lock = await _get_inflight_op_lock(f"idem:{req.idempotency_key}")
-        async with op_lock, _state_mutation_lock:
-            cached_resp = await _run_in_mutation_executor(
-                _sync_client_cached_lookup_sync, req, client_uuid, desired_state
-            )
-            if cached_resp is not None:
-                return cached_resp
-            return await _sync_client_internal(req, client_uuid, desired_state)
 
     async with _state_mutation_lock:
         return await _sync_client_internal(req, client_uuid, desired_state)
@@ -2595,8 +2374,6 @@ def _batch_sync_clients_sync(
     succeeded: List[str] = []
     failed: Dict[str, str] = {}
     pending_mutations: List[tuple[str, bool, Optional[int], Optional[str], str, Dict[str, str]]] = []
-    pending_idempotency: List[tuple[str, Dict[str, Any]]] = []
-    seen_batch_idem: Dict[str, tuple[str, str, str, Optional[int]]] = {}
     try:
         preloaded_entries = client_store.load_client_entries()
     except Exception as exc:
@@ -2645,22 +2422,6 @@ def _batch_sync_clients_sync(
                     else "disabled"
                 )
                 eff_svc = resolve_effective_service(item.service)
-                item_idem_key = getattr(item, "idempotency_key", None)
-                idem_sig = (clean_uuid, desired_state, eff_svc, item.version)
-                if item_idem_key:
-                    prev_batch = seen_batch_idem.get(item_idem_key)
-                    if prev_batch is not None:
-                        if prev_batch != idem_sig:
-                            failed[clean_uuid] = f"Idempotency key '{item_idem_key}' reused within batch with different parameters"
-                        else:
-                            succeeded.append(clean_uuid)
-                        continue
-                    if item_idem_key in completed_idempotent_ops:
-                        cached_idem = _sync_client_cached_lookup_sync(item, clean_uuid, desired_state)
-                        if cached_idem is not None:
-                            seen_batch_idem[item_idem_key] = idem_sig
-                            succeeded.append(clean_uuid)
-                            continue
                 sync_res = _sync_client_unlocked_sync(
                     item,
                     clean_uuid,
@@ -2681,13 +2442,8 @@ def _batch_sync_clients_sync(
                             f"version={sync_res.get('version')}"
                         )
                     else:
-                        if item_idem_key:
-                            seen_batch_idem[item_idem_key] = idem_sig
                         succeeded.append(clean_uuid)
                 elif isinstance(sync_res, dict) and sync_res.get("idempotent") is True:
-                    if item_idem_key:
-                        seen_batch_idem[item_idem_key] = idem_sig
-                        pending_idempotency.append((item_idem_key, sync_res))
                     succeeded.append(clean_uuid)
                 else:
                     init_states = (
@@ -2713,10 +2469,6 @@ def _batch_sync_clients_sync(
                             init_states if isinstance(init_states, dict) else {},
                         )
                     )
-                    if item_idem_key:
-                        seen_batch_idem[item_idem_key] = idem_sig
-                        if isinstance(sync_res, dict):
-                            pending_idempotency.append((item_idem_key, sync_res))
                     succeeded.append(clean_uuid)
             except HTTPException as exc:
                 failed[clean_uuid or str(item.uuid)] = str(exc.detail)
@@ -2776,9 +2528,6 @@ def _batch_sync_clients_sync(
                     detail=f"Failed to persist batch client state: {persist_error}",
                 ) from persist_error
 
-            for idem_key, idem_resp in pending_idempotency:
-                completed_idempotent_ops[idem_key] = idem_resp
-
     if not failed:
         node_sync_state["status"] = "synchronized"
         node_sync_state["last_synced_at"] = time.time()
@@ -2812,16 +2561,52 @@ async def _sync_client_internal(
     persist_to_store: bool = True,
     preloaded_entries: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    uuid_lock = await _get_inflight_op_lock(f"uuid:{client_uuid}")
-    async with uuid_lock:
-        return await _run_in_mutation_executor(
-            _sync_client_unlocked_sync,
-            req,
-            client_uuid,
-            desired_state,
-            persist_to_store=persist_to_store,
-            preloaded_entries=preloaded_entries,
-        )
+    return await _run_in_mutation_executor(
+        _sync_client_unlocked_sync,
+        req,
+        client_uuid,
+        desired_state,
+        persist_to_store=persist_to_store,
+        preloaded_entries=preloaded_entries,
+    )
+
+
+def _rollback_inbounds(
+    tags: List[str],
+    client_uuid: str,
+    effective_service: str,
+    initial_states: Dict[str, str],
+    *,
+    explicit_email: Optional[str],
+    stored_entry: Optional[Dict[str, Any]],
+    reason: str,
+) -> None:
+    """Restore previously mutated inbounds to their captured initial states."""
+    for rb_tag in tags:
+        try:
+            init_st = initial_states.get(rb_tag, "disabled")
+            em = _xray_email_for_inbound(
+                client_uuid,
+                rb_tag,
+                effective_service,
+                explicit_email=explicit_email,
+                stored_entry=stored_entry,
+            )
+            grpc_client.ensure_user_state(
+                rb_tag,
+                client_uuid,
+                desired_state=init_st,
+                flow=get_inbound_flow(rb_tag),
+                email=em,
+            )
+        except Exception as rb_exc:
+            logger.error(
+                "Rollback (%s) failed for user %s on inbound %s: %s",
+                reason,
+                _mask_uuid(client_uuid),
+                rb_tag,
+                rb_exc,
+            )
 
 
 @_with_state_mutation_thread_lock
@@ -3039,23 +2824,15 @@ def _sync_client_unlocked_sync(
             failed_inbounds.append(tag)
 
     if failed_inbounds:
-        # Rollback succeeded inbounds to their exact initial states
-        for rb_tag in succeeded_inbounds:
-            try:
-                init_st = initial_states.get(rb_tag, "disabled")
-                em = _xray_email_for_inbound(
-                    client_uuid, rb_tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
-                )
-                grpc_client.ensure_user_state(
-                    rb_tag, client_uuid, desired_state=init_st, flow=get_inbound_flow(rb_tag), email=em
-                )
-            except Exception as rb_exc:
-                logger.error(
-                    "Rollback failed for user %s on inbound %s: %s",
-                    _mask_uuid(client_uuid),
-                    rb_tag,
-                    rb_exc,
-                )
+        _rollback_inbounds(
+            succeeded_inbounds,
+            client_uuid,
+            effective_service,
+            initial_states,
+            explicit_email=req_email,
+            stored_entry=curr_entry,
+            reason="sync error",
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to sync user on inbounds: {failed_inbounds}",
@@ -3103,23 +2880,15 @@ def _sync_client_unlocked_sync(
             _mask_uuid(client_uuid),
             unverified_inbounds,
         )
-        # Rollback all inbounds to exact initial states upon verification failure
-        for rb_tag in succeeded_inbounds:
-            try:
-                init_st = initial_states.get(rb_tag, "disabled")
-                em = _xray_email_for_inbound(
-                    client_uuid, rb_tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
-                )
-                grpc_client.ensure_user_state(
-                    rb_tag, client_uuid, desired_state=init_st, flow=get_inbound_flow(rb_tag), email=em
-                )
-            except Exception as rb_exc:
-                logger.error(
-                    "Rollback after unverified postcondition failed for %s on %s: %s",
-                    _mask_uuid(client_uuid),
-                    rb_tag,
-                    rb_exc,
-                )
+        _rollback_inbounds(
+            succeeded_inbounds,
+            client_uuid,
+            effective_service,
+            initial_states,
+            explicit_email=req_email,
+            stored_entry=curr_entry,
+            reason="unverified postcondition",
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Postcondition verification failed: inbounds {unverified_inbounds} unverified for state {desired_state}",
@@ -3141,23 +2910,15 @@ def _sync_client_unlocked_sync(
                 client_store.remove_client(client_uuid, version=effective_ver, service=effective_service)
         except Exception as e:
             logger.error("Failed to persist client state to disk: %s", e)
-            # Rollback Xray RAM state to exact initial states so RAM does not diverge from disk
-            for rb_tag in succeeded_inbounds:
-                try:
-                    init_st = initial_states.get(rb_tag, "disabled")
-                    em = _xray_email_for_inbound(
-                        client_uuid, rb_tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
-                    )
-                    grpc_client.ensure_user_state(
-                        rb_tag, client_uuid, desired_state=init_st, flow=get_inbound_flow(rb_tag), email=em
-                    )
-                except Exception as rb_exc:
-                    logger.error(
-                        "Rollback after persistence failure failed for %s on %s: %s",
-                        _mask_uuid(client_uuid),
-                        rb_tag,
-                        rb_exc,
-                    )
+            _rollback_inbounds(
+                succeeded_inbounds,
+                client_uuid,
+                effective_service,
+                initial_states,
+                explicit_email=req_email,
+                stored_entry=curr_entry,
+                reason="persistence failure",
+            )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Failed to persist client state: {str(e)}",
@@ -3184,8 +2945,6 @@ def _sync_client_unlocked_sync(
 
     if not persist_to_store:
         resp["initial_states"] = initial_states
-    elif req.idempotency_key:
-        completed_idempotent_ops[req.idempotency_key] = resp
 
     return resp
 

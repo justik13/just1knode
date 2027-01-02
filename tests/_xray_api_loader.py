@@ -150,17 +150,6 @@ def _ensure_stub_modules() -> None:
         em_stub.EpochManager = EpochManager  # type: ignore[attr-defined]
         sys.modules["epoch_manager"] = em_stub
 
-    if "idempotency_store" not in sys.modules:
-        idem_stub = types.ModuleType("idempotency_store")
-
-        class DurableIdempotencyStore(dict):
-            def __init__(self, *_a: Any, **_kw: Any) -> None:
-                super().__init__()
-
-        idem_stub.DurableIdempotencyStore = DurableIdempotencyStore  # type: ignore[attr-defined]
-        idem_stub._resolve_idempotency_db_path = lambda *_a, **_kw: Path("/tmp/test-idem.db")  # type: ignore[attr-defined]
-        sys.modules["idempotency_store"] = idem_stub
-
 
 def load_xray_api_app() -> types.ModuleType:
     """Import scripts/xray_api/app.py cleanly using worktree client_store."""

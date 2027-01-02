@@ -1,4 +1,4 @@
-"""Unit tests for POST /v1/clients/sync fencing, X-API-Key rate limiting, EpochManager, and DurableIdempotencyStore."""
+"""Unit tests for POST /v1/clients/sync fencing, X-API-Key rate limiting, and EpochManager."""
 
 from __future__ import annotations
 
@@ -58,9 +58,6 @@ def _setup_sync_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, epoch: s
     clients_path = tmp_path / "clients.json"
     clients_path.write_text(json.dumps({"clients": {}}), encoding="utf-8")
 
-    idem_mod = _load_real_module("xray_api_real_idem_for_sync", "idempotency_store.py")
-    idem_store = idem_mod.DurableIdempotencyStore(tmp_path / "idempotency.db")
-
     store = app.ClientStore(clients_path)
     fake_grpc = _FakeGrpc()
 
@@ -80,7 +77,6 @@ def _setup_sync_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, epoch: s
     monkeypatch.setattr(app, "client_store", store)
     monkeypatch.setattr(app, "grpc_client", fake_grpc)
     monkeypatch.setattr(app, "epoch_manager", epoch_stub)
-    monkeypatch.setattr(app, "completed_idempotent_ops", idem_store)
     monkeypatch.setattr(app, "get_node_state_metadata", lambda: {"role": "ru_hub"})
     monkeypatch.setattr(
         app,
@@ -122,7 +118,7 @@ async def _exercise_sync_client(
     assert exc_ep.value.status_code == 412
     assert fake_grpc.calls == []
 
-    # 2. Valid sync with idempotency_key -> applied + durable idempotent cache hit
+    # 2. Valid sync with deprecated idempotency_key (no-op) -> applied + version-based idempotent retry
     req_ok = app.ClientSyncRequest(
         client_id=uid,
         desired_state="active",
@@ -138,25 +134,13 @@ async def _exercise_sync_client(
     assert res1["all_inbounds_verified"] is True
     assert len(fake_grpc.calls) == 1
 
-    # Duplicate idempotency key returns cached response without re-invoking gRPC
+    # Duplicate version/state returns idempotent response without re-invoking gRPC
     res1_dup = await app.sync_client(req_ok, True)
     assert res1_dup["idempotent"] is True
     assert res1_dup["verified_epoch"] == "ep-live-1"
     assert len(fake_grpc.calls) == 1
 
-    # Same idempotency key with different desired_state -> 409 Conflict
-    req_conflict = app.ClientSyncRequest(
-        client_id=uid,
-        desired_state="disabled",
-        version=6,
-        service="vless",
-        idempotency_key="sync-k1",
-    )
-    with pytest.raises(app.HTTPException) as exc_conf:
-        await app.sync_client(req_conflict, True)
-    assert exc_conf.value.status_code == 409
-
-    # 3. Disable v6 -> disabled, then stale v5 active is fenced with already_newer
+    # 3. Disable v6 (reusing deprecated idempotency_key is ignored) -> disabled, then stale v5 active is fenced
     res_dis = await app.sync_client(
         app.ClientSyncRequest(
             client_id=uid,
@@ -164,6 +148,7 @@ async def _exercise_sync_client(
             version=6,
             service="vless",
             expected_node_epoch="ep-live-1",
+            idempotency_key="sync-k1",
         ),
         True,
     )
@@ -257,11 +242,10 @@ def test_verify_api_key_and_auth_rate_limit(monkeypatch: pytest.MonkeyPatch) -> 
             app._failed_auth_blocked_until.pop(test_ip, None)
 
 
-def test_real_epoch_manager_and_durable_idempotency_store(
+def test_real_epoch_manager(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     em_mod = _load_real_module("xray_api_real_epoch_manager", "epoch_manager.py")
-    idem_mod = _load_real_module("xray_api_real_idempotency_store", "idempotency_store.py")
 
     em = em_mod.EpochManager(
         file_path=str(tmp_path / "epoch.json"),
@@ -285,18 +269,6 @@ def test_real_epoch_manager_and_durable_idempotency_store(
     # Process stopped -> fail-closed None
     proc_state.update({"pid": None, "starttime": None})
     assert em.get_current_running_epoch() is None
-
-    # DurableIdempotencyStore persists across re-instantiation
-    db_path = tmp_path / "idem.db"
-    store1 = idem_mod.DurableIdempotencyStore(db_path)
-    uid = str(uuid.uuid4())
-    store1["op-1"] = {"client_id": uid, "state": "active", "verified_epoch": ep2}
-
-    store2 = idem_mod.DurableIdempotencyStore(db_path)
-    assert "op-1" in store2
-    assert store2["op-1"]["verified_epoch"] == ep2
-    assert store2.pop("op-1")["client_id"] == uid
-    assert "op-1" not in store2
 
 
 def test_client_sync_request_real_pydantic_validation() -> None:

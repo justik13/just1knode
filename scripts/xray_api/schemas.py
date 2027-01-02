@@ -23,7 +23,9 @@ class ClientSyncRequest(BaseModel):
     email: Optional[str] = Field(None, description="Optional client email/identifier")
     expected_node_epoch: Optional[str] = Field(None, description="Optional node epoch fencing")
     idempotency_key: Optional[str] = Field(
-        None, max_length=256, description="Optional idempotency key for durable retry"
+        None,
+        max_length=256,
+        description="Deprecated no-op field kept for rolling compatibility",
     )
     service: Optional[Literal["vless", "white_internet", "wl"]] = Field(
         None, description="Optional service filter: 'vless' or 'white_internet'"
@@ -141,6 +143,32 @@ class BridgeSpec(BaseModel):
         return self
 
 
+class ExitNodeSpec(BaseModel):
+    id: Optional[str] = Field(default=None, max_length=64)
+    tag: Optional[str] = Field(default=None, max_length=64)
+    code: str = Field(..., min_length=1, max_length=48, pattern=r"^[a-zA-Z0-9_-]+$")
+    location_code: Optional[str] = None
+    name: Optional[str] = None
+    ip: str
+    port: int = Field(default=443, ge=1, le=65535)
+    sni: str
+    uuid: str
+    is_default: bool = False
+    route_user: Optional[str] = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_exit_node(self) -> "ExitNodeSpec":
+        self.ip = _validate_ipv4_strict(self.ip)
+        self.sni = _validate_fqdn_strict(self.sni)
+        self.uuid = _validate_uuid_strict(self.uuid)
+        self.code = self.code.strip().lower()
+        if self.route_user is not None:
+            self.route_user = _validate_route_user_strict(self.route_user) if self.route_user.strip() else None
+        if self.location_code is not None:
+            self.location_code = self.location_code.strip().lower() or None
+        return self
+
+
 class ReverseTargetSpec(BaseModel):
     code: str = Field(..., min_length=1, max_length=48, pattern=r"^[a-zA-Z0-9_-]+$")
     ip: str
@@ -233,7 +261,7 @@ class NodeLinksUpdateRequest(BaseModel):
     standard: Optional[NodeLinksSectionSpec] = None
     bi: Optional[NodeLinksSectionSpec] = None
     probe_bridges: Optional[List[BridgeSpec]] = None
-    exit_nodes: Optional[List[BridgeSpec]] = None
+    exit_nodes: Optional[List[ExitNodeSpec]] = None
     allowed_ru_ips: Optional[List[str]] = None
     allowed_hub_ips: Optional[List[str]] = None
     incoming_hubs: Optional[List[IncomingHubSpec]] = None
