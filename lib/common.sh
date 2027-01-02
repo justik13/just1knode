@@ -687,6 +687,41 @@ _ufw_delete_rules_by_comment() {
     fi
 }
 
+read_safe_json_file() {
+    local target_path="$1"
+    python3 -c '
+import json, os, stat, sys
+path = sys.argv[1]
+MAX_BYTES = 2 * 1024 * 1024
+fd = -1
+try:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+        print("{}")
+        raise SystemExit(0)
+    raw = os.read(fd, MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        print("{}")
+        raise SystemExit(0)
+    data = json.loads(raw.decode("utf-8"))
+    print(json.dumps(data if isinstance(data, dict) else {}, ensure_ascii=False))
+except Exception:
+    print("{}")
+finally:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+' "$target_path"
+}
+
+read_links_json() {
+    read_safe_json_file "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}"
+}
+
 heal_node_firewall_and_stealth() {
     # 1. Применяем системное скрытие (IPv6 leak protection + ICMP stealth)
     apply_node_sysctl_hardening
@@ -791,34 +826,16 @@ heal_node_firewall_and_stealth() {
         local ip_cand
         while IFS= read -r ip_cand; do
             [[ -n "$ip_cand" ]] && allowed_ips+=("$ip_cand")
-        done < <(python3 -c '
-import ipaddress, json, os, stat, sys
+        done < <(LINKS_JSON="$(read_safe_json_file "$links_file")" python3 -c '
+import ipaddress, json, os, sys
 
-links_path, mode = sys.argv[1:3]
-MAX_BYTES = 2 * 1024 * 1024
-def load_d(p):
-    fd = -1
-    try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(p, flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
-            return {}
-        raw = os.read(fd, MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            return {}
-        d = json.loads(raw.decode("utf-8"))
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-lk = load_d(links_path)
+mode = sys.argv[1]
+try:
+    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
+    if not isinstance(lk, dict):
+        lk = {}
+except Exception:
+    lk = {}
 seen = []
 
 def add_ip(v):
@@ -848,7 +865,7 @@ for item in (lk.get("incoming_hubs") or []):
 
 for ip in seen:
     print(ip)
-' "$links_file" "$mode" 2>/dev/null || true)
+' "$mode" 2>/dev/null || true)
 
         # Отзыв устаревших правил UFW этого типа (другой порт или IP больше нет в белом списке)
         local stale_nums=()
@@ -908,14 +925,13 @@ for ip in seen:
 
         if [[ -f "$state_file" ]]; then
             local missing_legacy_ips=""
-            missing_legacy_ips="$(python3 -c '
-import json, sys
+            missing_legacy_ips="$(LINKS_JSON="$(read_safe_json_file "$links_file")" STATE_JSON="$(read_safe_json_file "$state_file")" python3 -c '
+import json, os, sys
 
-links_path, state_path, mode = sys.argv[1:4]
-def load_d(p):
+mode = sys.argv[1]
+def parse_d(raw):
     try:
-        with open(p, "r", encoding="utf-8") as f:
-            d = json.load(f)
+        d = json.loads(raw or "{}")
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
@@ -940,8 +956,8 @@ def extract_ips(d, keys, arr_keys=()):
                         res.add(s)
     return res
 
-lk = load_d(links_path)
-st = load_d(state_path)
+lk = parse_d(os.environ.get("LINKS_JSON"))
+st = parse_d(os.environ.get("STATE_JSON"))
 if mode == "eu_hub":
     lk_ips = extract_ips(lk, ("allowed_ru_ips",), ("incoming_hubs",))
     st_ips = extract_ips(st, ("allowed_ru_ips",))
@@ -951,7 +967,7 @@ else:
 missing = sorted(st_ips - lk_ips)
 if missing:
     print(", ".join(missing))
-' "$links_file" "$state_file" "$mode" 2>/dev/null || true)"
+' "$mode" 2>/dev/null || true)"
             if [[ -n "$missing_legacy_ips" ]]; then
                 warn "Фаервол UFW (${mode}): в state.json найдены legacy IP (${missing_legacy_ips}), отсутствующие в links.json. UFW опирается на links.json (SSOT бота) — проверьте связи в админке бота."
             fi
