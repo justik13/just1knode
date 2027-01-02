@@ -59,7 +59,12 @@ try:
         json.dump(payload, fh, ensure_ascii=False)
         fh.flush()
         os.fsync(fh.fileno())
-    os.chmod(tmp_path, 0o640)
+    try:
+        import grp
+        os.chown(tmp_path, -1, grp.getgrnam("xrayapi").gr_gid)
+        os.chmod(tmp_path, 0o640)
+    except (ImportError, KeyError, PermissionError, OSError):
+        os.chmod(tmp_path, 0o644)
     os.replace(tmp_path, dst)
 except Exception:
     try:
