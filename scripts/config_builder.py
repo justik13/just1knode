@@ -177,12 +177,11 @@ def _load_service_clients(clients_db: Any) -> tuple[dict[str, dict], dict[str, d
     for cid, meta in raw_clients_entries.items():
         if not isinstance(meta, dict):
             continue
-        top_tombstone = bool(meta.get("tombstone", False))
         ss = meta.get("service_states") if isinstance(meta.get("service_states"), dict) else {}
         svc_emails = meta.get("service_emails") if isinstance(meta.get("service_emails"), dict) else {}
         st_v = ss.get("vless")
         if isinstance(st_v, dict):
-            if st_v.get("is_active") and not st_v.get("tombstone") and not top_tombstone:
+            if st_v.get("is_active"):
                 cand_v = st_v.get("email") or svc_emails.get("vless") or meta.get("email")
                 cand_v_str = str(cand_v).strip() if cand_v else ""
                 if (
@@ -199,7 +198,7 @@ def _load_service_clients(clients_db: Any) -> tuple[dict[str, dict], dict[str, d
                 revoked_vless.add(cid)
         st_w = ss.get("white_internet")
         if isinstance(st_w, dict):
-            if st_w.get("is_active") and not st_w.get("tombstone") and not top_tombstone:
+            if st_w.get("is_active"):
                 cand_w = st_w.get("email") or svc_emails.get("white_internet") or meta.get("email")
                 cand_w_str = str(cand_w).strip() if cand_w else ""
                 if (

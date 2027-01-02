@@ -305,10 +305,6 @@ EOF
 }
 
 harden_node_permissions() {
-    local force_migrate=0
-    if [[ "${1:-}" == "--force-migrate" ]]; then
-        force_migrate=1
-    fi
     local le_dir="${LETSENCRYPT_DIR:-/etc/letsencrypt}"
     local xray_cfg_dir="${XRAY_CONFIG_DIR:-/usr/local/etc/xray}"
     local state_dir="${STATE_DIR:-/etc/just1knode}"
@@ -359,28 +355,6 @@ harden_node_permissions() {
     local api_state_dir="${API_STATE_DIR:-${state_dir}/api}"
     if [[ -d "${state_dir}" && ! -L "${state_dir}" ]]; then
         mkdir -p "${api_state_dir}" 2>/dev/null || true
-        if declare -F _migrate_legacy_api_state_files >/dev/null 2>&1; then
-            _migrate_legacy_api_state_files "${state_dir}" "${api_state_dir}" "${force_migrate}"
-        else
-            local _mig _src _dst
-            for _mig in clients.json links.json .apply_pending bot_status.json idempotency.db idempotency.db-wal idempotency.db-shm; do
-                _src="${state_dir}/${_mig}"
-                _dst="${api_state_dir}/${_mig}"
-                if [[ "$force_migrate" != "1" ]]; then
-                    if [[ "$_mig" == "links.json" && "${LINKS_FILE:-}" == "$_src" ]]; then
-                        continue
-                    fi
-                    if [[ "$_mig" == "clients.json" && "${CLIENTS_FILE:-}" == "$_src" ]]; then
-                        continue
-                    fi
-                fi
-                if [[ -L "$_src" ]]; then
-                    rm -f "$_src" 2>/dev/null || true
-                elif [[ -f "$_src" && ! -e "$_dst" ]]; then
-                    mv -n "$_src" "$_dst" 2>/dev/null || true
-                fi
-            done
-        fi
         if [[ $has_xrayapi -eq 1 ]]; then
             chown -h root:xrayapi "${state_dir}" "${api_state_dir}" 2>/dev/null || true
         fi
@@ -464,24 +438,10 @@ EOF
     chmod 750 "${XRAY_API_LIB}"
 
     # Права на чтение/синхронизацию TLS сертификатов, конфигурации Xray и каталога состояния.
-    # Если мигрируем legacy-файлы (включая SQLite WAL) из ${STATE_DIR} в ${API_STATE_DIR},
-    # сначала чисто останавливаем xray-api, чтобы не переносить открытые WAL-файлы под живым процессом.
-    local _need_legacy_mig=0
-    local _chk
-    for _chk in clients.json links.json .apply_pending bot_status.json idempotency.db idempotency.db-wal idempotency.db-shm; do
-        if [[ -f "${STATE_DIR}/${_chk}" && ! -L "${STATE_DIR}/${_chk}" && ! -e "${API_STATE_DIR}/${_chk}" ]]; then
-            _need_legacy_mig=1
-            break
-        fi
-    done
-    if [[ $_need_legacy_mig -eq 1 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray-api 2>/dev/null; then
-        systemctl stop xray-api 2>/dev/null || true
-    fi
-
     local le_dir="${LETSENCRYPT_DIR:-/etc/letsencrypt}"
     local xray_cfg_dir="${XRAY_CONFIG_DIR:-/usr/local/etc/xray}"
     mkdir -p "${le_dir}/live" "${xray_cfg_dir}/tls" 2>/dev/null || true
-    harden_node_permissions --force-migrate
+    harden_node_permissions
 
     # Финальная синхронизация прав на каталог агента
     chown -R root:xrayapi "${XRAY_API_DIR}" 2>/dev/null || true

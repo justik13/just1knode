@@ -559,12 +559,9 @@ def is_wl_inbound_tag(t: str) -> bool:
 def resolve_effective_service(service: Optional[str] = None) -> str:
     """Deterministically resolves the canonical service namespace ('vless' or 'white_internet')."""
     if service:
-        s = str(service).strip().lower()
-        if s in ("wl", "white_internet"):
-            return "white_internet"
-        if s in ("vless", "xray_vless"):
-            return "vless"
-        return s
+        canon = client_store.canonicalize_service(service)
+        if canon:
+            return canon
     discovered = get_all_managed_inbounds()
     if any(is_wl_inbound_tag(t) for t in discovered):
         return "white_internet"
