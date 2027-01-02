@@ -2696,6 +2696,36 @@ def _resolve_orphan_emails_for_tag(
     return matched
 
 
+def _update_orphan_index_cache(
+    orphan_index_cache: Optional[Dict[str, Dict[str, List[str]]]],
+    tag: str,
+    client_uuid_lower: str,
+    email: str,
+    desired_state: str,
+) -> None:
+    """Keep per-batch orphan email index coherent when Xray RAM changes mid-batch."""
+    if orphan_index_cache is None or tag not in orphan_index_cache:
+        return
+    em_clean = (email or "").strip()
+    em_low = em_clean.lower()
+    if not em_clean or em_low.endswith(":revbridge"):
+        return
+    idx = orphan_index_cache[tag]
+    if desired_state == "disabled":
+        existing = idx.get(client_uuid_lower)
+        if not existing:
+            return
+        updated = [e for e in existing if e.lower() != em_low]
+        if updated:
+            idx[client_uuid_lower] = updated
+        else:
+            idx.pop(client_uuid_lower, None)
+    else:
+        existing = idx.setdefault(client_uuid_lower, [])
+        if all(e.lower() != em_low for e in existing):
+            existing.append(em_clean)
+
+
 @_with_state_mutation_thread_lock
 def _sync_client_unlocked_sync(
     req: ClientSyncRequest,
@@ -2953,6 +2983,9 @@ def _sync_client_unlocked_sync(
                     tag, client_uuid, desired_state=desired_state, flow=get_inbound_flow(tag), email=em
                 )
                 tag_done_emails.append(em)
+                _update_orphan_index_cache(
+                    orphan_index_cache, tag, client_uuid.lower(), em, desired_state
+                )
             succeeded_inbounds.append(tag)
             succeeded_emails_by_tag[tag] = tag_done_emails
         except Exception as e:
@@ -2965,6 +2998,9 @@ def _sync_client_unlocked_sync(
             failed_inbounds.append(tag)
 
     if failed_inbounds:
+        if orphan_index_cache is not None:
+            for rb_tag in succeeded_inbounds:
+                orphan_index_cache.pop(rb_tag, None)
         _rollback_inbounds(
             succeeded_inbounds,
             client_uuid,
@@ -2991,6 +3027,8 @@ def _sync_client_unlocked_sync(
             epoch_before,
             epoch_after,
         )
+        if orphan_index_cache is not None:
+            orphan_index_cache.clear()
         raise HTTPException(
             status_code=status.HTTP_412_PRECONDITION_FAILED,
             detail=f"epoch_drift_during_mutation: Xray instance changed during sync ({epoch_before} -> {epoch_after})",
@@ -3030,6 +3068,9 @@ def _sync_client_unlocked_sync(
             _mask_uuid(client_uuid),
             unverified_inbounds,
         )
+        if orphan_index_cache is not None:
+            for rb_tag in succeeded_inbounds:
+                orphan_index_cache.pop(rb_tag, None)
         _rollback_inbounds(
             succeeded_inbounds,
             client_uuid,
