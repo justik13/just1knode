@@ -576,7 +576,12 @@ update_node() {
                 fi
             fi
 
-            # 2. Резервная копия xray-api и venv
+            # 2. Резервная копия xray-api, venv и метаданных state/config/unit
+            local api_meta_backup=""
+            local state_dir_rb="${STATE_DIR:-/etc/just1knode}"
+            local api_state_dir_rb="${API_STATE_DIR:-${state_dir_rb}/api}"
+            local api_env_rb="${XRAY_API_CONFIG_ENV:-/etc/xray-api/config.env}"
+            local api_unit_rb="${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/xray-api.service"
             if [[ -d "${tmp_dir}/scripts/xray_api" && -d "$api_dir" ]]; then
                 if systemctl is-active --quiet xray-api 2>/dev/null; then
                     api_was_active=true
@@ -597,6 +602,15 @@ update_node() {
                         error "Не удалось создать резервную копию venv для ${api_dir}. Обновление отменено."
                         return 1
                     fi
+                fi
+
+                api_meta_backup="${backup_root}/api_meta"
+                mkdir -p "$api_meta_backup"
+                [[ -f "$api_env_rb" ]] && cp -a "$api_env_rb" "${api_meta_backup}/config.env" 2>/dev/null || true
+                [[ -f "$api_unit_rb" ]] && cp -a "$api_unit_rb" "${api_meta_backup}/xray-api.service" 2>/dev/null || true
+                if [[ -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
+                    mkdir -p "${api_meta_backup}/state_dir"
+                    cp -a "${state_dir_rb}/." "${api_meta_backup}/state_dir/" 2>/dev/null || true
                 fi
             fi
 
@@ -622,6 +636,7 @@ update_node() {
 
                 # Откат xray-api
                 if [[ -n "$code_backup" && -d "$code_backup" ]]; then
+                    systemctl stop xray-api 2>/dev/null || true
                     find "$api_dir" -mindepth 1 -maxdepth 1 ! -name 'venv*' -exec rm -rf {} + 2>/dev/null || true
                     if ! cp -a "$code_backup"/. "${api_dir}/" 2>/dev/null; then
                         warn "Критическая ошибка: не удалось восстановить файлы ${api_dir} из бэкапа!"
@@ -634,6 +649,31 @@ update_node() {
                             rb_ok=false
                         fi
                         venv_backup=""
+                    fi
+                    if [[ -n "$api_meta_backup" && -d "$api_meta_backup" ]]; then
+                        if [[ -f "${api_meta_backup}/config.env" ]]; then
+                            if ! cp -a "${api_meta_backup}/config.env" "$api_env_rb" 2>/dev/null; then
+                                warn "Не удалось восстановить ${api_env_rb} из бэкапа!"
+                                rb_ok=false
+                            fi
+                        fi
+                        if [[ -f "${api_meta_backup}/xray-api.service" ]]; then
+                            if ! cp -a "${api_meta_backup}/xray-api.service" "$api_unit_rb" 2>/dev/null; then
+                                warn "Не удалось восстановить ${api_unit_rb} из бэкапа!"
+                                rb_ok=false
+                            else
+                                systemctl daemon-reload 2>/dev/null || true
+                            fi
+                        fi
+                        if [[ -d "${api_meta_backup}/state_dir" && -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
+                            if [[ ! -d "${api_meta_backup}/state_dir/api" && -d "$api_state_dir_rb" ]]; then
+                                rm -rf "$api_state_dir_rb" 2>/dev/null || true
+                            fi
+                            if ! cp -a "${api_meta_backup}/state_dir/." "${state_dir_rb}/" 2>/dev/null; then
+                                warn "Не удалось восстановить состояние ${state_dir_rb} из бэкапа!"
+                                rb_ok=false
+                            fi
+                        fi
                     fi
                     ensure_xrayapi_user
                     chown -R root:xrayapi "$api_dir" 2>/dev/null || true

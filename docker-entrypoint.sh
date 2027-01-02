@@ -35,9 +35,10 @@ cat <<EOF > /etc/just1knode/state.json
 }
 EOF
 
-# Initialize empty clients and links if missing
-[[ -f /etc/just1knode/clients.json ]] || echo "{}" > /etc/just1knode/clients.json
-[[ -f /etc/just1knode/links.json ]] || echo "{}" > /etc/just1knode/links.json
+# Initialize empty clients and links in /etc/just1knode/api if missing
+mkdir -p /etc/just1knode/api
+[[ -f /etc/just1knode/api/clients.json ]] || echo "{}" > /etc/just1knode/api/clients.json
+[[ -f /etc/just1knode/api/links.json ]] || echo "{}" > /etc/just1knode/api/links.json
 
 # Build the exact full Xray configuration
 python3 - <<'PYEOF'
@@ -147,9 +148,9 @@ export XRAY_API_KEY
 export XRAY_GRPC_HOST="127.0.0.1"
 export XRAY_GRPC_PORT="${GRPC_PORT}"
 export XRAY_CONFIG_PATH="/usr/local/etc/xray/config.json"
-export CLIENTS_FILE_PATH="/etc/just1knode/clients.json"
+export CLIENTS_FILE_PATH="/etc/just1knode/api/clients.json"
 export STATE_FILE_PATH="/etc/just1knode/state.json"
-export LINKS_FILE_PATH="/etc/just1knode/links.json"
+export LINKS_FILE_PATH="/etc/just1knode/api/links.json"
 export PYTHONPATH="/opt/just1knode/scripts/xray_api"
 
 echo "==> Starting Just1kNode FastAPI agent on port ${PORT}..."
