@@ -36,12 +36,46 @@ get_broken_module_reason() {
     return 1
 }
 
+_persist_module_errors_json() {
+    local err_file="${MODULE_ERRORS_PATH:-${STATE_DIR:-/etc/just1knode}/module_errors.json}"
+    local err_dir
+    err_dir="$(dirname "$err_file")"
+    if [[ $EUID -ne 0 ]] || [[ ! -d "$err_dir" ]]; then
+        return 0
+    fi
+    local pairs=() idx
+    for ((idx = 0; idx < ${#BROKEN_MODULE_IDS[@]}; idx++)); do
+        pairs+=("${BROKEN_MODULE_IDS[$idx]}" "${BROKEN_MODULE_REASONS[$idx]}")
+    done
+    python3 - "$err_file" "${pairs[@]}" <<'PYEOF' 2>/dev/null || true
+import json, os, sys, tempfile
+dst = sys.argv[1]
+items = sys.argv[2:]
+payload = {items[i]: items[i + 1] for i in range(0, len(items) - 1, 2)}
+tmp_dir = os.path.dirname(dst) or "."
+fd, tmp_path = tempfile.mkstemp(prefix=".module_errors.", dir=tmp_dir)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp_path, 0o640)
+    os.replace(tmp_path, dst)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+PYEOF
+}
+
 load_all_transport_modules() {
     LOADED_TRANSPORT_MODULES=()
     BROKEN_MODULE_IDS=()
     BROKEN_MODULE_REASONS=()
 
-    local t_dir mod_id mod_file
+    local t_dir mod_id mod_file spec_raw
     t_dir="$(_modules_transports_dir)"
     for mod_id in "${TRANSPORT_MODULE_IDS[@]}"; do
         mod_file="${t_dir}/${mod_id}.sh"
@@ -51,13 +85,27 @@ load_all_transport_modules() {
             continue
         fi
         # shellcheck source=/dev/null
-        if source "$mod_file"; then
-            LOADED_TRANSPORT_MODULES+=("$mod_id")
-        else
+        if ! source "$mod_file"; then
             BROKEN_MODULE_IDS+=("$mod_id")
             BROKEN_MODULE_REASONS+=("Ошибка загрузки (source)")
+            continue
         fi
+        if [[ "$mod_id" == cdn_* ]]; then
+            if ! declare -F "${mod_id}_spec" >/dev/null 2>&1; then
+                BROKEN_MODULE_IDS+=("$mod_id")
+                BROKEN_MODULE_REASONS+=("Отсутствует функция ${mod_id}_spec")
+                continue
+            fi
+            spec_raw="$("${mod_id}_spec" 2>/dev/null || true)"
+            if [[ -z "$spec_raw" ]] || ! python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if isinstance(d, dict) and bool(d) else 1)' "$spec_raw" 2>/dev/null; then
+                BROKEN_MODULE_IDS+=("$mod_id")
+                BROKEN_MODULE_REASONS+=("Невалидный JSON из ${mod_id}_spec")
+                continue
+            fi
+        fi
+        LOADED_TRANSPORT_MODULES+=("$mod_id")
     done
+    _persist_module_errors_json
     return 0
 }
 
