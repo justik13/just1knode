@@ -2373,7 +2373,18 @@ def _batch_sync_clients_sync(
 
     succeeded: List[str] = []
     failed: Dict[str, str] = {}
-    pending_mutations: List[tuple[str, bool, Optional[int], Optional[str], str, Dict[str, str]]] = []
+    pending_mutations: List[
+        tuple[
+            str,
+            bool,
+            Optional[int],
+            Optional[str],
+            str,
+            Dict[str, str],
+            Dict[str, List[str]],
+        ]
+    ] = []
+    orphan_index_cache: Dict[str, Dict[str, List[str]]] = {}
     try:
         preloaded_entries = client_store.load_client_entries()
     except Exception as exc:
@@ -2428,6 +2439,7 @@ def _batch_sync_clients_sync(
                     desired_state,
                     persist_to_store=False,
                     preloaded_entries=working_entries,
+                    orphan_index_cache=orphan_index_cache,
                 )
                 if isinstance(sync_res, dict) and sync_res.get("result") == "already_newer":
                     node_state = sync_res.get("state")
@@ -2451,6 +2463,11 @@ def _batch_sync_clients_sync(
                         if isinstance(sync_res, dict)
                         else {}
                     )
+                    resolved_emails = (
+                        sync_res.pop("orphan_emails_by_tag", {})
+                        if isinstance(sync_res, dict)
+                        else {}
+                    )
                     client_store._mutate_entry(
                         working_entries,
                         clean_uuid,
@@ -2467,6 +2484,7 @@ def _batch_sync_clients_sync(
                             item.email,
                             eff_svc,
                             init_states if isinstance(init_states, dict) else {},
+                            resolved_emails if isinstance(resolved_emails, dict) else {},
                         )
                     )
                     succeeded.append(clean_uuid)
@@ -2481,7 +2499,7 @@ def _batch_sync_clients_sync(
                 client_store._ensure_dir()
                 with client_store._file_lock():
                     entries = client_store.load_client_entries()
-                    for c_uid, is_act, ver, em, svc, _init_st in pending_mutations:
+                    for c_uid, is_act, ver, em, svc, _init_st, _orig_emails in pending_mutations:
                         disk_entry = entries.get(c_uid)
                         if isinstance(disk_entry, dict):
                             svc_key = client_store.canonicalize_service(svc)
@@ -2506,21 +2524,24 @@ def _batch_sync_clients_sync(
 
             if persist_error is not None:
                 logger.error("Batch client_store persist failed: %s", persist_error)
-                for c_uid, _is_act, _ver, em, svc, init_states in reversed(pending_mutations):
+                for c_uid, _is_act, _ver, em, svc, init_states, orig_emails_by_tag in reversed(pending_mutations):
                     orig_entry = preloaded_entries.get(c_uid)
                     for tag in get_target_inbounds(service=svc):
                         try:
-                            mail = _xray_email_for_inbound(
-                                c_uid,
-                                tag,
-                                svc,
-                                explicit_email=em,
-                                stored_entry=orig_entry,
-                            )
+                            rollback_emails = orig_emails_by_tag.get(tag) or [
+                                _xray_email_for_inbound(
+                                    c_uid,
+                                    tag,
+                                    svc,
+                                    explicit_email=em,
+                                    stored_entry=orig_entry,
+                                )
+                            ]
                             init_st = init_states.get(tag, "disabled")
-                            grpc_client.ensure_user_state(
-                                tag, c_uid, desired_state=init_st, flow=get_inbound_flow(tag), email=mail
-                            )
+                            for mail in rollback_emails:
+                                grpc_client.ensure_user_state(
+                                    tag, c_uid, desired_state=init_st, flow=get_inbound_flow(tag), email=mail
+                                )
                         except Exception:
                             pass
                 raise HTTPException(
@@ -2580,25 +2601,31 @@ def _rollback_inbounds(
     explicit_email: Optional[str],
     stored_entry: Optional[Dict[str, Any]],
     reason: str,
+    emails_by_tag: Optional[Dict[str, List[str]]] = None,
 ) -> None:
     """Restore previously mutated inbounds to their captured initial states."""
     for rb_tag in tags:
         try:
             init_st = initial_states.get(rb_tag, "disabled")
-            em = _xray_email_for_inbound(
-                client_uuid,
-                rb_tag,
-                effective_service,
-                explicit_email=explicit_email,
-                stored_entry=stored_entry,
-            )
-            grpc_client.ensure_user_state(
-                rb_tag,
-                client_uuid,
-                desired_state=init_st,
-                flow=get_inbound_flow(rb_tag),
-                email=em,
-            )
+            tag_emails = emails_by_tag.get(rb_tag) if emails_by_tag else None
+            if not tag_emails:
+                tag_emails = [
+                    _xray_email_for_inbound(
+                        client_uuid,
+                        rb_tag,
+                        effective_service,
+                        explicit_email=explicit_email,
+                        stored_entry=stored_entry,
+                    )
+                ]
+            for em in tag_emails:
+                grpc_client.ensure_user_state(
+                    rb_tag,
+                    client_uuid,
+                    desired_state=init_st,
+                    flow=get_inbound_flow(rb_tag),
+                    email=em,
+                )
         except Exception as rb_exc:
             logger.error(
                 "Rollback (%s) failed for user %s on inbound %s: %s",
@@ -2609,6 +2636,96 @@ def _rollback_inbounds(
             )
 
 
+def _is_fallback_only_tombstone(
+    entry: Optional[Dict[str, Any]],
+    client_uuid: str,
+    effective_service: str,
+) -> bool:
+    """Return True when entry is missing or holds only a fallback email while disabled."""
+    if not isinstance(entry, dict) or not entry:
+        return True
+    svc_states = entry.get("service_states")
+    svc_meta = _lookup_service_state(svc_states, effective_service) if isinstance(svc_states, dict) else None
+    is_active = bool(svc_meta.get("is_active")) if isinstance(svc_meta, dict) else bool(entry.get("is_active"))
+    if is_active:
+        return False
+    em = ""
+    if isinstance(svc_meta, dict) and svc_meta.get("email"):
+        em = str(svc_meta["email"]).strip().lower()
+    elif isinstance(entry.get("service_emails"), dict):
+        raw_se = entry["service_emails"].get(effective_service)
+        if raw_se:
+            em = str(raw_se).strip().lower()
+    elif entry.get("email"):
+        em = str(entry["email"]).strip().lower()
+    uid_low = client_uuid.lower()
+    suffix = "wi" if effective_service == "white_internet" else "std"
+    return (not em) or em in (uid_low, f"{uid_low}:{suffix}")
+
+
+def _resolve_orphan_emails_for_tag(
+    tag: str,
+    client_uuid_lower: str,
+    orphan_index_cache: Optional[Dict[str, Dict[str, List[str]]]],
+) -> List[str]:
+    """Resolve real non-:revbridge Xray email(s) matching decoded account.id, caching per batch."""
+    if orphan_index_cache is not None and tag in orphan_index_cache:
+        return list(orphan_index_cache[tag].get(client_uuid_lower, ()))
+    user_entries = grpc_client.get_inbound_user_entries(tag)
+    if orphan_index_cache is not None:
+        idx: Dict[str, List[str]] = {}
+        seen_by_uid: Dict[str, set[str]] = {}
+        for uid, em in user_entries:
+            if not uid or not em or em.lower().endswith(":revbridge"):
+                continue
+            em_low = em.lower()
+            seen = seen_by_uid.setdefault(uid, set())
+            if em_low not in seen:
+                seen.add(em_low)
+                idx.setdefault(uid, []).append(em)
+        orphan_index_cache[tag] = idx
+        return list(idx.get(client_uuid_lower, ()))
+    seen_em: set[str] = set()
+    matched: List[str] = []
+    for uid, em in user_entries:
+        if uid == client_uuid_lower and em and not em.lower().endswith(":revbridge"):
+            em_low = em.lower()
+            if em_low not in seen_em:
+                seen_em.add(em_low)
+                matched.append(em)
+    return matched
+
+
+def _update_orphan_index_cache(
+    orphan_index_cache: Optional[Dict[str, Dict[str, List[str]]]],
+    tag: str,
+    client_uuid_lower: str,
+    email: str,
+    desired_state: str,
+) -> None:
+    """Keep per-batch orphan email index coherent when Xray RAM changes mid-batch."""
+    if orphan_index_cache is None or tag not in orphan_index_cache:
+        return
+    em_clean = (email or "").strip()
+    em_low = em_clean.lower()
+    if not em_clean or em_low.endswith(":revbridge"):
+        return
+    idx = orphan_index_cache[tag]
+    if desired_state == "disabled":
+        existing = idx.get(client_uuid_lower)
+        if not existing:
+            return
+        updated = [e for e in existing if e.lower() != em_low]
+        if updated:
+            idx[client_uuid_lower] = updated
+        else:
+            idx.pop(client_uuid_lower, None)
+    else:
+        existing = idx.setdefault(client_uuid_lower, [])
+        if all(e.lower() != em_low for e in existing):
+            existing.append(em_clean)
+
+
 @_with_state_mutation_thread_lock
 def _sync_client_unlocked_sync(
     req: ClientSyncRequest,
@@ -2617,6 +2734,7 @@ def _sync_client_unlocked_sync(
     *,
     persist_to_store: bool = True,
     preloaded_entries: Optional[Dict[str, Any]] = None,
+    orphan_index_cache: Optional[Dict[str, Dict[str, List[str]]]] = None,
 ) -> Dict[str, Any]:
     node_meta = get_node_state_metadata()
     node_role = str(node_meta.get("role") or "").strip().lower()
@@ -2695,8 +2813,18 @@ def _sync_client_unlocked_sync(
             # Idempotent retry: exact same version and same desired_state already applied!
             if curr_ver is not None and req.version == curr_ver and curr_state == desired_state:
                 inbounds_healthy = True
+                need_orphan_check = (
+                    desired_state == "disabled"
+                    and not getattr(req, "email", None)
+                    and _is_fallback_only_tombstone(curr_entry, client_uuid, effective_service)
+                )
                 for tag in target_inbounds:
                     try:
+                        if need_orphan_check:
+                            if _resolve_orphan_emails_for_tag(tag, client_uuid.lower(), orphan_index_cache):
+                                inbounds_healthy = False
+                                break
+                            continue
                         em = _xray_email_for_inbound(
                             client_uuid,
                             tag,
@@ -2794,36 +2922,85 @@ def _sync_client_unlocked_sync(
                 }
 
     req_email = getattr(req, "email", None)
+    # For orphaned disable without explicit email (missing entry or fallback-only tombstone),
+    # resolve real email(s) by matching decoded account.id via GetInboundUsers.
+    orphan_emails_by_tag: Dict[str, List[str]] = {}
+    if desired_state == "disabled" and not req_email and _is_fallback_only_tombstone(
+        curr_entry, client_uuid, effective_service
+    ):
+        client_uuid_lower = client_uuid.lower()
+        for tag in target_inbounds:
+            try:
+                matched_emails = _resolve_orphan_emails_for_tag(
+                    tag, client_uuid_lower, orphan_index_cache
+                )
+            except Exception as e:
+                logger.error(
+                    "GetInboundUsers failed while resolving orphan %s on inbound %s: %s",
+                    _mask_uuid(client_uuid),
+                    tag,
+                    e,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Xray gRPC GetInboundUsers failure on {tag}: {e}",
+                ) from e
+            if matched_emails:
+                orphan_emails_by_tag[tag] = matched_emails
+
     # Capture initial runtime state before mutations for deterministic rollback
     initial_states: Dict[str, str] = {}
     for tag in target_inbounds:
         try:
-            em = _xray_email_for_inbound(
-                client_uuid, tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
-            )
-            initial_states[tag] = "active" if grpc_client.probe_user_presence(tag, client_uuid, email=em) else "disabled"
+            if orphan_emails_by_tag.get(tag):
+                initial_states[tag] = "active"
+            else:
+                em = _xray_email_for_inbound(
+                    client_uuid, tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
+                )
+                initial_states[tag] = (
+                    "active"
+                    if grpc_client.probe_user_presence(tag, client_uuid, email=em)
+                    else "disabled"
+                )
         except Exception:
             initial_states[tag] = "disabled"
 
     # Execute mutation across all target inbounds
     succeeded_inbounds: List[str] = []
+    succeeded_emails_by_tag: Dict[str, List[str]] = {}
     failed_inbounds: List[str] = []
     for tag in target_inbounds:
+        tag_done_emails: List[str] = []
         try:
-            em = _xray_email_for_inbound(
-                client_uuid, tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
-            )
-            grpc_client.ensure_user_state(
-                tag, client_uuid, desired_state=desired_state, flow=get_inbound_flow(tag), email=em
-            )
+            target_emails = orphan_emails_by_tag.get(tag) or [
+                _xray_email_for_inbound(
+                    client_uuid, tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
+                )
+            ]
+            for em in target_emails:
+                grpc_client.ensure_user_state(
+                    tag, client_uuid, desired_state=desired_state, flow=get_inbound_flow(tag), email=em
+                )
+                tag_done_emails.append(em)
+                _update_orphan_index_cache(
+                    orphan_index_cache, tag, client_uuid.lower(), em, desired_state
+                )
             succeeded_inbounds.append(tag)
+            succeeded_emails_by_tag[tag] = tag_done_emails
         except Exception as e:
+            if tag_done_emails:
+                succeeded_inbounds.append(tag)
+                succeeded_emails_by_tag[tag] = tag_done_emails
             logger.error(
                 "Failed to sync user %s on inbound %s: %s", _mask_uuid(client_uuid), tag, e
             )
             failed_inbounds.append(tag)
 
     if failed_inbounds:
+        if orphan_index_cache is not None:
+            for rb_tag in succeeded_inbounds:
+                orphan_index_cache.pop(rb_tag, None)
         _rollback_inbounds(
             succeeded_inbounds,
             client_uuid,
@@ -2832,6 +3009,7 @@ def _sync_client_unlocked_sync(
             explicit_email=req_email,
             stored_entry=curr_entry,
             reason="sync error",
+            emails_by_tag=succeeded_emails_by_tag or orphan_emails_by_tag or None,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -2849,6 +3027,8 @@ def _sync_client_unlocked_sync(
             epoch_before,
             epoch_after,
         )
+        if orphan_index_cache is not None:
+            orphan_index_cache.clear()
         raise HTTPException(
             status_code=status.HTTP_412_PRECONDITION_FAILED,
             detail=f"epoch_drift_during_mutation: Xray instance changed during sync ({epoch_before} -> {epoch_after})",
@@ -2859,13 +3039,21 @@ def _sync_client_unlocked_sync(
     unverified_inbounds: List[str] = []
     for tag in target_inbounds:
         try:
-            em = _xray_email_for_inbound(
-                client_uuid, tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
-            )
+            target_emails = orphan_emails_by_tag.get(tag) or [
+                _xray_email_for_inbound(
+                    client_uuid, tag, effective_service, explicit_email=req_email, stored_entry=curr_entry
+                )
+            ]
             if desired_state == "active":
-                is_verified = grpc_client.probe_user_presence(tag, client_uuid, email=em)
+                is_verified = all(
+                    grpc_client.probe_user_presence(tag, client_uuid, email=em)
+                    for em in target_emails
+                )
             else:
-                is_verified = grpc_client.verify_user_absent(tag, client_uuid, email=em)
+                is_verified = all(
+                    grpc_client.verify_user_absent(tag, client_uuid, email=em)
+                    for em in target_emails
+                )
             if is_verified:
                 verified_inbounds.append(tag)
             else:
@@ -2880,6 +3068,9 @@ def _sync_client_unlocked_sync(
             _mask_uuid(client_uuid),
             unverified_inbounds,
         )
+        if orphan_index_cache is not None:
+            for rb_tag in succeeded_inbounds:
+                orphan_index_cache.pop(rb_tag, None)
         _rollback_inbounds(
             succeeded_inbounds,
             client_uuid,
@@ -2888,6 +3079,7 @@ def _sync_client_unlocked_sync(
             explicit_email=req_email,
             stored_entry=curr_entry,
             reason="unverified postcondition",
+            emails_by_tag=orphan_emails_by_tag or None,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -2918,6 +3110,7 @@ def _sync_client_unlocked_sync(
                 explicit_email=req_email,
                 stored_entry=curr_entry,
                 reason="persistence failure",
+                emails_by_tag=orphan_emails_by_tag or None,
             )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -2945,6 +3138,8 @@ def _sync_client_unlocked_sync(
 
     if not persist_to_store:
         resp["initial_states"] = initial_states
+        if orphan_emails_by_tag:
+            resp["orphan_emails_by_tag"] = orphan_emails_by_tag
 
     return resp
 
@@ -2984,9 +3179,21 @@ def _inventory_entry_version(
     return None
 
 
+def _extract_client_uuid_from_email(raw_email: str) -> Optional[str]:
+    """Extract canonical lowercase UUID from Xray user email, excluding static :revbridge entries."""
+    cleaned = (raw_email or "").strip()
+    if not cleaned or cleaned.lower().endswith(":revbridge"):
+        return None
+    candidate = cleaned.split(":", 1)[0].strip()
+    try:
+        return str(uuid_lib.UUID(candidate)).lower()
+    except ValueError:
+        return None
+
+
 @_with_state_mutation_thread_lock
 def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[str, Any]:
-    """Run blocking client_store read, epoch sync, and Xray gRPC presence probes off the event loop."""
+    """Run blocking client_store read, epoch sync, and Xray gRPC GetInboundUsers snapshot off the event loop."""
     target_inbounds = (
         get_target_inbounds(service=req.service)
         if (req and req.service)
@@ -3007,9 +3214,9 @@ def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[
         }
 
     # Determine which clients to probe:
-    client_ids = req.client_ids if req and req.client_ids else None
-    if client_ids and len(client_ids) > 1000:
-        client_ids = client_ids[:1000]
+    explicit_client_ids = req.client_ids if req and req.client_ids else None
+    if explicit_client_ids and len(explicit_client_ids) > 1000:
+        explicit_client_ids = explicit_client_ids[:1000]
 
     stored_entries = {}
     try:
@@ -3023,13 +3230,48 @@ def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[
     except Exception as e:
         logger.warning("Could not load stored client entries for inventory: %s", e)
 
+    # Query real Xray RAM once per inbound (excluding static :revbridge entries).
+    inbound_emails_by_tag: Dict[str, set[str]] = {}
+    inbound_cids_by_tag: Dict[str, set[str]] = {}
+    observed_orphan_cids: List[str] = []
+    seen_orphan_cids: set[str] = set()
+    for tag in target_inbounds:
+        try:
+            raw_entries = grpc_client.get_inbound_user_entries(tag)
+        except Exception as e:
+            logger.error("GetInboundUsers failed for inbound %s: %s", tag, e)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Xray gRPC GetInboundUsers failure on {tag}: {e}",
+            ) from e
+        tag_emails: set[str] = set()
+        tag_cids: set[str] = set()
+        for account_uuid, raw_email in raw_entries:
+            cleaned_email = str(raw_email or "").strip()
+            if cleaned_email.lower().endswith(":revbridge"):
+                continue
+            if cleaned_email:
+                tag_emails.add(cleaned_email.lower())
+            cid = account_uuid or _extract_client_uuid_from_email(cleaned_email)
+            if cid:
+                tag_cids.add(cid)
+                if cid not in seen_orphan_cids:
+                    seen_orphan_cids.add(cid)
+                    observed_orphan_cids.append(cid)
+        inbound_emails_by_tag[tag] = tag_emails
+        inbound_cids_by_tag[tag] = tag_cids
+
     eff_req_svc = resolve_effective_service(req.service) if (req and req.service) else None
-    if not client_ids:
-        client_ids = [
-            cid
-            for cid, meta in stored_entries.items()
-            if isinstance(meta, dict) and _should_include_in_inventory(meta, eff_req_svc)
-        ]
+    if explicit_client_ids:
+        client_ids = explicit_client_ids
+    else:
+        combined: Dict[str, None] = {}
+        for cid, meta in stored_entries.items():
+            if isinstance(meta, dict) and _should_include_in_inventory(meta, eff_req_svc):
+                combined[str(cid)] = None
+        for cid in observed_orphan_cids:
+            combined[cid] = None
+        client_ids = list(combined.keys())
 
     inventory: Dict[str, Any] = {}
     for cid in client_ids:
@@ -3043,18 +3285,15 @@ def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[
             stored_entries.get(clean_cid) if isinstance(stored_entries, dict) else None
         )
         for tag in target_inbounds:
-            try:
-                em = _xray_email_for_inbound(
-                    clean_cid,
-                    tag,
-                    eff_req_svc,
-                    stored_entry=stored_cid_entry,
-                )
-                present = grpc_client.probe_user_presence(tag, clean_cid, email=em)
-                inbound_presence[tag] = present
-            except Exception as e:
-                logger.warning("Probe error for %s on %s: %s", _mask_uuid(clean_cid), tag, e)
-                inbound_presence[tag] = False
+            em = _xray_email_for_inbound(
+                clean_cid,
+                tag,
+                eff_req_svc,
+                stored_entry=stored_cid_entry,
+            )
+            tag_emails = inbound_emails_by_tag[tag]
+            tag_cids = inbound_cids_by_tag[tag]
+            inbound_presence[tag] = (em.lower() in tag_emails) or (clean_cid in tag_cids)
 
         all_active = all(inbound_presence.values()) if inbound_presence else False
         all_disabled = not any(inbound_presence.values()) if inbound_presence else True
