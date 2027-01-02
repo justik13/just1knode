@@ -55,7 +55,6 @@
     - `scripts/xray_api/xray_grpc.py` — gRPC-клиент к Xray (`HandlerService`, `StatsService`) и in-memory реестр `_active_users`.
     - `scripts/xray_api/client_store.py` — локальный crash-recovery кэш `clients.json` с per-service состояниями и версиями.
     - `scripts/xray_api/epoch_manager.py` — вычисление и хранение `node_epoch` по `xray_pid`, `starttime` (`/proc/<pid>/stat`) и `boot_id` (`/proc/sys/kernel/random/boot_id`).
-    - `scripts/xray_api/idempotency_store.py` — SQLite WAL-хранилище идемпотентных ответов с автоматической ротацией.
     - `scripts/xray_api/compile_proto.py`, `scripts/xray_api/proto/`, `scripts/xray_api/generated/` — `.proto` Xray и каталог скомпилированных gRPC-стабов.
     - `scripts/xray_api/requirements.txt`, `scripts/xray_api/xray-api.service` — зависимости и шаблон юнита.
 - Конфигурация и CI: `VERSION`, `pyproject.toml`, `.shellcheckrc`, `.github/workflows/tests.yml` (ShellCheck, `compileall`, `ruff`, `pytest`), `Dockerfile`, `docker-entrypoint.sh`, `tests/test_config_builder.py`.
