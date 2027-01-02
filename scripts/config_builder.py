@@ -595,12 +595,34 @@ def build_ru_hub_nginx(
     if bot_domain:
         if yandex_only_cidrs:
             yandex_geo_entries = ["    default 0;"] + [f"    {cidr} 1;" for cidr in yandex_only_cidrs]
+            v4_part = r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+            h_part = r"[0-9a-fA-F]{1,4}"
+            # Strict, linear-time (disjoint branches, no nested unbounded quantifiers) RFC 4291 IPv6 pattern.
+            v6_part = (
+                rf"(?:{h_part}:){{7}}{h_part}"
+                rf"|(?:{h_part}:){{1,7}}:"
+                rf"|(?:{h_part}:){{6}}:{h_part}"
+                rf"|(?:{h_part}:){{5}}(?::{h_part}){{1,2}}"
+                rf"|(?:{h_part}:){{4}}(?::{h_part}){{1,3}}"
+                rf"|(?:{h_part}:){{3}}(?::{h_part}){{1,4}}"
+                rf"|(?:{h_part}:){{2}}(?::{h_part}){{1,5}}"
+                rf"|{h_part}:(?::{h_part}){{1,6}}"
+                rf"|:(?::{h_part}){{1,7}}"
+                rf"|::"
+                rf"|(?:{h_part}:){{6}}{v4_part}"
+                rf"|(?:{h_part}:){{5}}:{v4_part}"
+                rf"|(?:{h_part}:){{4}}:(?:{h_part}:)?{v4_part}"
+                rf"|(?:{h_part}:){{3}}:(?:{h_part}:){{0,2}}{v4_part}"
+                rf"|(?:{h_part}:){{2}}:(?:{h_part}:){{0,3}}{v4_part}"
+                rf"|{h_part}::(?:{h_part}:){{0,4}}{v4_part}"
+                rf"|::(?:{h_part}:){{0,5}}{v4_part}"
+            )
             geo_map_block += (
                 f"geo {geo_peer_var} $just1k_is_yandex_cdn_peer {{\n"
                 + "\n".join(yandex_geo_entries) + "\n"
                 "}\n\n"
                 "map $http_x_forwarded_for_y $just1k_yff_ip {\n"
-                '    "~(?:,|\\s|^)((?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|(?=[0-9a-fA-F:.]{0,44}:)[0-9a-fA-F:.]{2,45})\\s*$" $1;\n'
+                f'    "~(?:,|\\s|^)({v4_part}|{v6_part})\\s*$" $1;\n'
                 '    default "";\n'
                 "}\n\n"
                 'map "${just1k_is_trusted_cdn_peer}:${just1k_is_yandex_cdn_peer}:${just1k_yff_ip}" $just1k_sub_client_ip {\n'

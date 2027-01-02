@@ -614,7 +614,40 @@ update_node() {
                 [[ -f "$apply_svc_rb" ]] && cp -a "$apply_svc_rb" "${api_meta_backup}/just1knode-apply.service" 2>/dev/null || true
                 if [[ -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
                     mkdir -p "${api_meta_backup}/state_dir"
-                    cp -a "${state_dir_rb}/." "${api_meta_backup}/state_dir/" 2>/dev/null || true
+                    tar -C "$state_dir_rb" \
+                        --exclude='./idempotency.db' \
+                        --exclude='./idempotency.db-wal' \
+                        --exclude='./idempotency.db-shm' \
+                        --exclude='./api/idempotency.db' \
+                        --exclude='./api/idempotency.db-wal' \
+                        --exclude='./api/idempotency.db-shm' \
+                        -cf - . 2>/dev/null | tar -C "${api_meta_backup}/state_dir" -xpf - 2>/dev/null || true
+                    chmod --reference="$state_dir_rb" "${api_meta_backup}/state_dir" 2>/dev/null || true
+                    local _idemp_src="${api_state_dir_rb}/idempotency.db"
+                    if [[ -f "$_idemp_src" && ! -L "$_idemp_src" ]]; then
+                        local _idemp_dst="${api_meta_backup}/state_dir/api/idempotency.db"
+                        mkdir -p "$(dirname "$_idemp_dst")" 2>/dev/null || true
+                        if ! python3 - "$_idemp_src" "$_idemp_dst" <<'PYEOF' 2>/dev/null
+import os, sqlite3, sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+src = sqlite3.connect(src_path, timeout=10.0)
+try:
+    dst = sqlite3.connect(dst_path, timeout=10.0)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+finally:
+    src.close()
+os.chmod(dst_path, 0o660)
+PYEOF
+                        then
+                            rm -f "$_idemp_dst" "${_idemp_dst}-wal" "${_idemp_dst}-shm" 2>/dev/null || true
+                            warn "Не удалось создать консистентный снимок SQLite ${_idemp_src}; обновление продолжено без бэкапа idempotency.db."
+                        else
+                            chown --reference="$_idemp_src" "$_idemp_dst" 2>/dev/null || true
+                        fi
+                    fi
                 fi
             fi
 
@@ -694,7 +727,7 @@ update_node() {
                         if [[ -d "${api_meta_backup}/state_dir" && -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
                             if [[ ! -d "${api_meta_backup}/state_dir/api" && -d "$api_state_dir_rb" ]]; then
                                 rm -rf "$api_state_dir_rb" 2>/dev/null || true
-                            elif [[ -d "$api_state_dir_rb" && ! -L "$api_state_dir_rb" ]]; then
+                            elif [[ -d "$api_state_dir_rb" && ! -L "$api_state_dir_rb" && -f "${api_meta_backup}/state_dir/api/idempotency.db" ]]; then
                                 rm -f "${api_state_dir_rb}/idempotency.db" "${api_state_dir_rb}/idempotency.db-wal" "${api_state_dir_rb}/idempotency.db-shm" 2>/dev/null || true
                             fi
                             if ! cp -a "${api_meta_backup}/state_dir/." "${state_dir_rb}/" 2>/dev/null; then
@@ -948,13 +981,37 @@ update_node_post() {
             if [[ "$role" == "ru_hub" ]]; then
                 JUST1KNODE_DEFER_XRAY_RESTART="1" update_xray_geodata --quiet || true
             fi
-            update_xray_core
+            local core_ok=0
+            if ( update_xray_core ); then
+                core_ok=1
+            fi
+            if [[ $core_ok -eq 1 ]]; then
+                if [[ "${JUST1KNODE_DEFERRED_NGINX_RESTART:-0}" == "1" ]]; then
+                    systemctl restart nginx 2>/dev/null || systemctl reload nginx 2>/dev/null || true
+                elif [[ "${JUST1KNODE_DEFERRED_NGINX_RELOAD:-0}" == "1" ]]; then
+                    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+                fi
+                if declare -F _cleanup_deferred_ngx_backups >/dev/null 2>&1; then
+                    _cleanup_deferred_ngx_backups
+                fi
+            else
+                if declare -F _restore_deferred_ngx_backups >/dev/null 2>&1; then
+                    _restore_deferred_ngx_backups
+                fi
+                if declare -F _cleanup_deferred_ngx_backups >/dev/null 2>&1; then
+                    _cleanup_deferred_ngx_backups
+                fi
+                error "Обновление ядра Xray завершилось сбоем; отложенная конфигурация Nginx восстановлена."
+                return 1
+            fi
         else
             update_xray_core
             if [[ "$role" == "ru_hub" ]]; then
                 update_xray_geodata --quiet || true
             fi
         fi
+    elif declare -F _cleanup_deferred_ngx_backups >/dev/null 2>&1; then
+        _cleanup_deferred_ngx_backups
     fi
     deploy_geodata_update_timer "${role:-unconfigured}" || true
 

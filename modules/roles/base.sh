@@ -162,7 +162,9 @@ EOF
         return 1
     fi
     systemctl enable nginx >/dev/null 2>&1 || true
-    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+    if [[ "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" != "1" ]]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+    fi
     return 0
 }
 
@@ -243,6 +245,60 @@ _write_applied_xray_hash() {
         chmod 644 "$tmp_hash" 2>/dev/null || true
         mv -f "$tmp_hash" "$applied_hash_file" 2>/dev/null || rm -f "$tmp_hash" 2>/dev/null || true
     fi
+}
+
+_DEFERRED_NGX_DIR=""
+_DEFERRED_NGX_HUB_BAK=""
+_DEFERRED_NGX_UP_BAK=""
+_DEFERRED_NGX_FB_BAK=""
+_DEFERRED_NGX_API_BAK=""
+_DEFERRED_HAD_NGX_HUB="false"
+_DEFERRED_HAD_NGX_UP="false"
+_DEFERRED_HAD_NGX_FB="false"
+JUST1KNODE_DEFERRED_NGINX_RELOAD=0
+JUST1KNODE_DEFERRED_NGINX_RESTART=0
+
+_restore_deferred_ngx_backups() {
+    local d="$_DEFERRED_NGX_DIR"
+    [[ -n "$d" ]] || return 0
+    if [[ -n "$_DEFERRED_NGX_HUB_BAK" && -f "$_DEFERRED_NGX_HUB_BAK" ]]; then
+        cp -f "$_DEFERRED_NGX_HUB_BAK" "${d}/sites-available/just1k-ru-hub.conf" 2>/dev/null || true
+    fi
+    if [[ "$_DEFERRED_HAD_NGX_HUB" == "true" && -f "${d}/sites-available/just1k-ru-hub.conf" ]]; then
+        ln -sf "${d}/sites-available/just1k-ru-hub.conf" "${d}/sites-enabled/just1k-ru-hub.conf" 2>/dev/null || true
+    elif [[ "$_DEFERRED_HAD_NGX_HUB" == "false" ]]; then
+        rm -f "${d}/sites-enabled/just1k-ru-hub.conf" 2>/dev/null || true
+    fi
+    if [[ -n "$_DEFERRED_NGX_UP_BAK" && -f "$_DEFERRED_NGX_UP_BAK" ]]; then
+        cp -f "$_DEFERRED_NGX_UP_BAK" "${d}/conf.d/just1k-xhttp-upstreams.conf" 2>/dev/null || true
+    elif [[ "$_DEFERRED_HAD_NGX_UP" == "false" ]]; then
+        rm -f "${d}/conf.d/just1k-xhttp-upstreams.conf" 2>/dev/null || true
+    fi
+    if [[ -n "$_DEFERRED_NGX_FB_BAK" && -f "$_DEFERRED_NGX_FB_BAK" ]]; then
+        cp -f "$_DEFERRED_NGX_FB_BAK" "${d}/sites-available/just1k-fallback80.conf" 2>/dev/null || true
+    fi
+    if [[ "$_DEFERRED_HAD_NGX_FB" == "true" && -f "${d}/sites-available/just1k-fallback80.conf" ]]; then
+        ln -sf "${d}/sites-available/just1k-fallback80.conf" "${d}/sites-enabled/just1k-fallback80.conf" 2>/dev/null || true
+    elif [[ "$_DEFERRED_HAD_NGX_FB" == "false" ]]; then
+        rm -f "${d}/sites-enabled/just1k-fallback80.conf" 2>/dev/null || true
+    fi
+    if [[ -n "$_DEFERRED_NGX_API_BAK" && -f "$_DEFERRED_NGX_API_BAK" ]]; then
+        cp -f "$_DEFERRED_NGX_API_BAK" "${d}/sites-available/just1k-vless-api.conf" 2>/dev/null || true
+    fi
+}
+
+_cleanup_deferred_ngx_backups() {
+    rm -f "$_DEFERRED_NGX_HUB_BAK" "$_DEFERRED_NGX_UP_BAK" "$_DEFERRED_NGX_FB_BAK" "$_DEFERRED_NGX_API_BAK" 2>/dev/null || true
+    _DEFERRED_NGX_DIR=""
+    _DEFERRED_NGX_HUB_BAK=""
+    _DEFERRED_NGX_UP_BAK=""
+    _DEFERRED_NGX_FB_BAK=""
+    _DEFERRED_NGX_API_BAK=""
+    _DEFERRED_HAD_NGX_HUB="false"
+    _DEFERRED_HAD_NGX_UP="false"
+    _DEFERRED_HAD_NGX_FB="false"
+    JUST1KNODE_DEFERRED_NGINX_RELOAD=0
+    JUST1KNODE_DEFERRED_NGINX_RESTART=0
 }
 
 apply_v2_hub_configuration() {
@@ -415,11 +471,13 @@ apply_v2_hub_configuration() {
 
     local effective_applied_hash="${applied_hash:-$xray_cfg_hash_before}"
     local xray_changed_or_stopped=0
+    local xray_restart_deferred=0
     if [[ -z "$effective_applied_hash" || -z "$xray_cfg_hash_after" || "$effective_applied_hash" != "$xray_cfg_hash_after" ]] || ! systemctl is-active --quiet xray; then
         xray_changed_or_stopped=1
     fi
     if [[ $xray_changed_or_stopped -eq 1 ]]; then
         if [[ "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" == "1" ]] && systemctl is-active --quiet xray 2>/dev/null; then
+            xray_restart_deferred=1
             log "Перезапуск Xray отложен до завершения обновления ядра."
         else
             if ! systemctl restart xray || ! systemctl is-active --quiet xray; then
@@ -437,17 +495,35 @@ apply_v2_hub_configuration() {
         _write_applied_xray_hash "$xray_cfg_hash_after"
     fi
 
-    if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]]; then
-        systemctl restart nginx 2>/dev/null || systemctl reload nginx 2>/dev/null || true
-    elif [[ -z "$nginx_cfg_hash_before" || "$nginx_cfg_hash_before" != "$nginx_cfg_hash_after" ]] || ! systemctl is-active --quiet nginx; then
-        systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+    local nginx_needs_reload=0
+    if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]] || [[ -z "$nginx_cfg_hash_before" || "$nginx_cfg_hash_before" != "$nginx_cfg_hash_after" ]] || ! systemctl is-active --quiet nginx; then
+        nginx_needs_reload=1
     fi
 
-    if [[ $xray_changed_or_stopped -eq 0 || "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" != "1" ]]; then
+    if [[ $xray_restart_deferred -eq 1 ]]; then
+        _cleanup_deferred_ngx_backups
+        _DEFERRED_NGX_DIR="$nginx_dir"
+        _DEFERRED_NGX_HUB_BAK="$prev_ngx_hub_bak"
+        _DEFERRED_NGX_UP_BAK="$prev_ngx_up_bak"
+        _DEFERRED_NGX_FB_BAK="$prev_ngx_fb_bak"
+        _DEFERRED_NGX_API_BAK="$prev_ngx_api_bak"
+        _DEFERRED_HAD_NGX_HUB="$had_ngx_hub_enabled"
+        _DEFERRED_HAD_NGX_UP="$had_ngx_up_conf"
+        _DEFERRED_HAD_NGX_FB="$had_ngx_fb_enabled"
+        JUST1KNODE_DEFERRED_NGINX_RELOAD="$nginx_needs_reload"
+        JUST1KNODE_DEFERRED_NGINX_RESTART="${NGINX_NEEDS_NOFILE_RESTART:-0}"
+        rm -f "$prev_xray_cfg_bak" 2>/dev/null || true
+        log "Перезагрузка Nginx отложена до завершения обновления ядра Xray."
+    else
+        if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]]; then
+            systemctl restart nginx 2>/dev/null || systemctl reload nginx 2>/dev/null || true
+        elif [[ $nginx_needs_reload -eq 1 ]]; then
+            systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+        fi
         ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
         ping_xray_api_health
+        _cleanup_apply_backups
     fi
-    _cleanup_apply_backups
 
     if declare -F deploy_geodata_update_timer >/dev/null 2>&1; then
         deploy_geodata_update_timer "$role" || true
