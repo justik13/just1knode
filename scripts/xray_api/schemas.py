@@ -215,8 +215,6 @@ class BiPresetPoolSpec(BaseModel):
 
 class NodeLinksSectionSpec(BaseModel):
     bridges: List[BridgeSpec] = Field(default_factory=list)
-    # Retained as optional no-op for zero-downtime rolling upgrades with older bots.
-    locations: Optional[Any] = None
     preset_pools: Optional[List[BiPresetPoolSpec]] = None
     secret_base_path: Optional[str] = Field(default=None, max_length=128)
 

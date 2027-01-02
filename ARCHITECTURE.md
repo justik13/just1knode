@@ -51,9 +51,9 @@
     - `scripts/xray_api/validators.py` — общие строгие валидаторы и нормализаторы (IPv4, FQDN, UUID, пути Nginx/XHTTP, `relay_port`, `bridge_transport`, `bridge_fp`), переиспользуемые в `schemas.py`, `app.py` и `config_builder.py`.
     - `scripts/xray_api/node_state.py` — атомарная запись JSON, чтение `last_apply.json`, кэшированная проверка TLS-сертификатов.
     - `scripts/xray_api/telemetry.py` — сборщики телеметрии хоста (`/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, `disk_usage`, `btime`).
-    - `scripts/xray_api/schemas.py` — Pydantic-схемы (в `NodeLinksSectionSpec` поле `locations` сохранено как опциональный no-op для совместимости при rolling-обновлениях).
+    - `scripts/xray_api/schemas.py` — Pydantic-схемы запросов и ответов API узла.
     - `scripts/xray_api/xray_grpc.py` — gRPC-клиент к Xray (`HandlerService`, `StatsService`) и in-memory реестр `_active_users`.
-    - `scripts/xray_api/client_store.py` — локальный crash-recovery кэш `clients.json` с per-service состояниями, версиями и автоочисткой старых tombstone.
+    - `scripts/xray_api/client_store.py` — локальный crash-recovery кэш `clients.json` с per-service состояниями и версиями.
     - `scripts/xray_api/epoch_manager.py` — вычисление и хранение `node_epoch` по `xray_pid`, `starttime` (`/proc/<pid>/stat`) и `boot_id` (`/proc/sys/kernel/random/boot_id`).
     - `scripts/xray_api/idempotency_store.py` — SQLite WAL-хранилище идемпотентных ответов с автоматической ротацией.
     - `scripts/xray_api/compile_proto.py`, `scripts/xray_api/proto/`, `scripts/xray_api/generated/` — `.proto` Xray и каталог скомпилированных gRPC-стабов.
@@ -78,11 +78,11 @@
 - **`POST /v1/clients/sync`** (auth): тело `ClientSyncRequest` (`client_id`/`uuid`, `desired_state`/`state`/`is_active`, `version`, `email`, `expected_node_epoch`, `idempotency_key`, `service`: `"vless"|"white_internet"|"wl"`).
   - На `eu_hub`/`exit_node` — no-op (`status: "success"`, `inbounds: []`).
   - Двухфазный epoch fencing: проверка `expected_node_epoch` до мутации (`412`) и неизменности эпохи после (`412`).
-  - Монотонный per-service version fencing: устаревшая версия или tombstone → `200` с `result: "already_newer"`, `fenced: true`.
+  - Монотонный per-service version fencing: устаревшая версия → `200` с `result: "already_newer"`, `fenced: true`.
   - Долговременная идемпотентность (`idempotency_key` в SQLite с проверкой совпадения параметров → `409` при конфликте, валидация против эпохи и `client_store`).
   - Применение через gRPC `HandlerService.AlterInbound` (`AddUserOperation` / `RemoveUserOperation`), read-after-write проверка и откат RAM Xray при частичном сбое, ошибке верификации или ошибке записи `clients.json` (`500`).
 - **`POST /v1/clients/batch-sync`** (auth): тело `ClientBatchSyncRequest` (`clients`). Выполняется под `_state_mutation_lock`, сохраняет `clients.json` одной атомарной записью (при сбое диска откатывает все gRPC-мутации), возвращает `{status: "ok"|"partial", succeeded, failed}`.
-- **`POST /v1/clients/inventory`** (auth, опционально `InventoryRequest`: `client_ids`, `service`): возвращает `node_epoch`, `managed_inbounds`, `inventory` (`observed_state`: `"active"|"disabled"|"partial"`, `inbounds`, `all_inbounds_matched`, `version`). Без `client_ids` включает активных и недавних неактивных/tombstoned клиентов.
+- **`POST /v1/clients/inventory`** (auth, опционально `InventoryRequest`: `client_ids`, `service`): возвращает `node_epoch`, `managed_inbounds`, `inventory` (`observed_state`: `"active"|"disabled"|"partial"`, `inbounds`, `all_inbounds_matched`, `version`). Без `client_ids` включает активных и недавних неактивных клиентов.
 
 ## 4. Хранение данных, внешние интеграции и переменные окружения
 
@@ -94,7 +94,7 @@
     - `state.json` (`640`, read-only для `xrayapi`) + `.lock` — роль, домен, `api_key`, `api_url`, `bot_ip`, `country_code`, `tunnel_uuid`, `relay_port`, `bridge_transport`, `bridge_xhttp_path`, `bridge_fp`, `secret_base_path`, `bot_domain`, `sub_path_prefix`, `cdn_domain`, `abuse_protection`, `repo_ref`, `modules`, локальные whitelist IP.
     - `.apply_running` (`644`), `last_apply.json` (`644`), `.applied_xray_hash` (`644`), `module_errors.json` (`640`).
   - В `/etc/just1knode/api/` (записывается `xrayapi`):
-    - `clients.json` (`660`) + `.lock` — локальный crash-recovery кэш клиентов (`clients.<uuid>.service_states`, `service_emails`, `tombstone`).
+    - `clients.json` (`660`) + `.lock` — локальный crash-recovery кэш клиентов (`clients.<uuid>.service_states`, `service_emails`).
     - `links.json` (`660`) + `.lock` — связи топологии от админки бота.
     - `idempotency.db` (+ WAL, `660`) — SQLite-кэш идемпотентных операций.
     - `.apply_pending` (`660`), `bot_status.json` (`640`).
