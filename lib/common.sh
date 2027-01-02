@@ -792,24 +792,45 @@ heal_node_firewall_and_stealth() {
         while IFS= read -r ip_cand; do
             [[ -n "$ip_cand" ]] && allowed_ips+=("$ip_cand")
         done < <(python3 -c '
-import json, sys
+import ipaddress, json, os, stat, sys
 
 links_path, mode = sys.argv[1:3]
+MAX_BYTES = 2 * 1024 * 1024
 def load_d(p):
+    fd = -1
     try:
-        with open(p, "r", encoding="utf-8") as f:
-            d = json.load(f)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(p, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+            return {}
+        raw = os.read(fd, MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            return {}
+        d = json.loads(raw.decode("utf-8"))
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 lk = load_d(links_path)
 seen = []
 
 def add_ip(v):
     s = str(v or "").strip()
-    if s and s != "-" and s not in seen:
-        seen.append(s)
+    if not s or s == "-":
+        return
+    try:
+        norm = str(ipaddress.IPv4Address(s))
+    except ValueError:
+        return
+    if norm not in seen:
+        seen.append(norm)
 
 keys = ("allowed_ru_ips",) if mode == "eu_hub" else ("allowed_hub_ips",)
 for k in keys:
