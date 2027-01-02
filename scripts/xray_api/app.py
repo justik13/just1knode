@@ -2984,9 +2984,21 @@ def _inventory_entry_version(
     return None
 
 
+def _extract_client_uuid_from_email(raw_email: str) -> Optional[str]:
+    """Extract canonical lowercase UUID from Xray user email, excluding static :revbridge entries."""
+    cleaned = (raw_email or "").strip()
+    if not cleaned or cleaned.lower().endswith(":revbridge"):
+        return None
+    candidate = cleaned.split(":", 1)[0].strip()
+    try:
+        return str(uuid_lib.UUID(candidate)).lower()
+    except ValueError:
+        return None
+
+
 @_with_state_mutation_thread_lock
 def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[str, Any]:
-    """Run blocking client_store read, epoch sync, and Xray gRPC presence probes off the event loop."""
+    """Run blocking client_store read, epoch sync, and Xray gRPC GetInboundUsers snapshot off the event loop."""
     target_inbounds = (
         get_target_inbounds(service=req.service)
         if (req and req.service)
@@ -3007,9 +3019,9 @@ def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[
         }
 
     # Determine which clients to probe:
-    client_ids = req.client_ids if req and req.client_ids else None
-    if client_ids and len(client_ids) > 1000:
-        client_ids = client_ids[:1000]
+    explicit_client_ids = req.client_ids if req and req.client_ids else None
+    if explicit_client_ids and len(explicit_client_ids) > 1000:
+        explicit_client_ids = explicit_client_ids[:1000]
 
     stored_entries = {}
     try:
@@ -3023,13 +3035,47 @@ def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[
     except Exception as e:
         logger.warning("Could not load stored client entries for inventory: %s", e)
 
+    # Query real Xray RAM once per inbound (excluding static :revbridge entries).
+    inbound_emails_by_tag: Dict[str, set[str]] = {}
+    inbound_cids_by_tag: Dict[str, set[str]] = {}
+    observed_orphan_cids: List[str] = []
+    seen_orphan_cids: set[str] = set()
+    for tag in target_inbounds:
+        try:
+            raw_users = grpc_client.get_inbound_users(tag)
+        except Exception as e:
+            logger.error("GetInboundUsers failed for inbound %s: %s", tag, e)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Xray gRPC GetInboundUsers failure on {tag}: {e}",
+            ) from e
+        tag_emails: set[str] = set()
+        tag_cids: set[str] = set()
+        for raw_email in raw_users:
+            cleaned_email = str(raw_email or "").strip()
+            if not cleaned_email or cleaned_email.lower().endswith(":revbridge"):
+                continue
+            tag_emails.add(cleaned_email.lower())
+            cid_from_email = _extract_client_uuid_from_email(cleaned_email)
+            if cid_from_email:
+                tag_cids.add(cid_from_email)
+                if cid_from_email not in seen_orphan_cids:
+                    seen_orphan_cids.add(cid_from_email)
+                    observed_orphan_cids.append(cid_from_email)
+        inbound_emails_by_tag[tag] = tag_emails
+        inbound_cids_by_tag[tag] = tag_cids
+
     eff_req_svc = resolve_effective_service(req.service) if (req and req.service) else None
-    if not client_ids:
-        client_ids = [
-            cid
-            for cid, meta in stored_entries.items()
-            if isinstance(meta, dict) and _should_include_in_inventory(meta, eff_req_svc)
-        ]
+    if explicit_client_ids:
+        client_ids = explicit_client_ids
+    else:
+        combined: Dict[str, None] = {}
+        for cid, meta in stored_entries.items():
+            if isinstance(meta, dict) and _should_include_in_inventory(meta, eff_req_svc):
+                combined[str(cid)] = None
+        for cid in observed_orphan_cids:
+            combined[cid] = None
+        client_ids = list(combined.keys())
 
     inventory: Dict[str, Any] = {}
     for cid in client_ids:
@@ -3043,18 +3089,15 @@ def _get_clients_inventory_sync(req: Optional[InventoryRequest] = None) -> Dict[
             stored_entries.get(clean_cid) if isinstance(stored_entries, dict) else None
         )
         for tag in target_inbounds:
-            try:
-                em = _xray_email_for_inbound(
-                    clean_cid,
-                    tag,
-                    eff_req_svc,
-                    stored_entry=stored_cid_entry,
-                )
-                present = grpc_client.probe_user_presence(tag, clean_cid, email=em)
-                inbound_presence[tag] = present
-            except Exception as e:
-                logger.warning("Probe error for %s on %s: %s", _mask_uuid(clean_cid), tag, e)
-                inbound_presence[tag] = False
+            em = _xray_email_for_inbound(
+                clean_cid,
+                tag,
+                eff_req_svc,
+                stored_entry=stored_cid_entry,
+            )
+            tag_emails = inbound_emails_by_tag[tag]
+            tag_cids = inbound_cids_by_tag[tag]
+            inbound_presence[tag] = (em.lower() in tag_emails) or (clean_cid in tag_cids)
 
         all_active = all(inbound_presence.values()) if inbound_presence else False
         all_disabled = not any(inbound_presence.values()) if inbound_presence else True

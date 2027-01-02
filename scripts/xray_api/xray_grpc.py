@@ -156,21 +156,62 @@ class XrayGrpcClient:
                 self.close()
                 raise
 
+    def get_inbound_users(self, inbound_tag: str, email: Optional[str] = None) -> set[str]:
+        """Return set of user emails currently present in Xray memory via gRPC GetInboundUsers.
+
+        When email is omitted/empty, fetches all users in the inbound in a single RPC.
+        When email is provided, performs an O(1) lookup by email in Xray's MemoryValidator.
+        """
+        if proxyman_cmd is None or proxyman_grpc is None:
+            raise RuntimeError("Protobuf modules not loaded")
+
+        clean_email = (email or "").strip()
+        req = proxyman_cmd.GetInboundUserRequest(tag=inbound_tag, email=clean_email)
+        with self._lock:
+            channel = self._get_channel()
+            stub = proxyman_grpc.HandlerServiceStub(channel)
+            try:
+                resp = stub.GetInboundUsers(req, timeout=self.timeout)
+                return {
+                    u.email.strip()
+                    for u in resp.users
+                    if u.email and u.email.strip()
+                }
+            except grpc.RpcError as exc:
+                logger.error(
+                    "GetInboundUsers(%s, email=%s) failed: %s",
+                    inbound_tag,
+                    "set" if clean_email else "all",
+                    exc,
+                )
+                self.close()
+                raise
+
     def probe_user_presence(
         self, inbound_tag: str, user_id: str, email: Optional[str] = None
     ) -> bool:
-        """Strictly non-destructive presence check via synchronized in-memory set (_active_users)."""
+        """Strictly non-destructive presence check against real Xray memory via GetInboundUsers."""
         eff_email = (email or user_id).strip()
-        with self._lock:
-            return (inbound_tag, eff_email) in self._active_users
+        if not eff_email:
+            return False
+        eff_lower = eff_email.lower()
+        return any(
+            u_email.lower() == eff_lower
+            for u_email in self.get_inbound_users(inbound_tag, email=eff_email)
+        )
 
     def verify_user_absent(
         self, inbound_tag: str, user_id: str, email: Optional[str] = None
     ) -> bool:
-        """Strictly non-destructive absence verification via synchronized in-memory set (_active_users)."""
+        """Strictly non-destructive absence verification against real Xray memory via GetInboundUsers."""
         eff_email = (email or user_id).strip()
-        with self._lock:
-            return (inbound_tag, eff_email) not in self._active_users
+        if not eff_email:
+            return True
+        eff_lower = eff_email.lower()
+        return all(
+            u_email.lower() != eff_lower
+            for u_email in self.get_inbound_users(inbound_tag, email=eff_email)
+        )
 
     def ensure_user_state(
         self,
