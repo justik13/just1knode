@@ -687,41 +687,6 @@ _ufw_delete_rules_by_comment() {
     fi
 }
 
-read_safe_json_file() {
-    local target_path="$1"
-    python3 -c '
-import json, os, stat, sys
-path = sys.argv[1]
-MAX_BYTES = 2 * 1024 * 1024
-fd = -1
-try:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
-        print("{}")
-        raise SystemExit(0)
-    raw = os.read(fd, MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES:
-        print("{}")
-        raise SystemExit(0)
-    data = json.loads(raw.decode("utf-8"))
-    print(json.dumps(data if isinstance(data, dict) else {}, ensure_ascii=False))
-except Exception:
-    print("{}")
-finally:
-    if fd >= 0:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-' "$target_path"
-}
-
-read_links_json() {
-    read_safe_json_file "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}"
-}
-
 heal_node_firewall_and_stealth() {
     # 1. Применяем системное скрытие (IPv6 leak protection + ICMP stealth)
     apply_node_sysctl_hardening
