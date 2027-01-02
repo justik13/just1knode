@@ -277,10 +277,11 @@ get_bot_connection_label() {
         return 0
     fi
     local info
-    info="$(python3 - "$status_file" <<'PYEOF'
-import json, sys, time
+    info="$(PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "$status_file" <<'PYEOF'
+import sys, time
+from safe_json import load_safe_json_dict
 try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    data = load_safe_json_dict(sys.argv[1])
     ts = int(data.get("last_seen_at") or 0)
     ip = str(data.get("bot_ip") or "").strip()
     if ts > 0:
