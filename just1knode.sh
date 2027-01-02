@@ -993,58 +993,58 @@ run_doctor() {
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
         log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
         local bridge_probe_res
-        bridge_probe_res=$(python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
-import json, os, socket, ssl, sys, time
-links_path = sys.argv[1]
+        bridge_probe_res=$(PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
+import json, socket, ssl, sys, time
+from safe_json import load_safe_json_dict
+links_path = sys.argv[1] if len(sys.argv) > 1 else ""
 node_role = sys.argv[2] if len(sys.argv) > 2 else ""
 targets = []
 reverse_ru_bridges = []
-if os.path.exists(links_path):
-    try:
-        links = json.load(open(links_path, encoding="utf-8"))
-        if node_role == "ru_hub":
-            link_groups = [
-                ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
-                ("bi", ((links.get("bi") or {}).get("bridges") if isinstance(links.get("bi"), dict) else None)),
-            ]
-        else:
-            link_groups = [
-                ("exit_nodes", links.get("exit_nodes")),
-                ("reverse_targets", links.get("reverse_targets")),
-            ]
-        seen_link_keys = set()
-        seen_rev_keys = set()
-        for bucket, items in link_groups:
-            for item in (items or []):
-                if not isinstance(item, dict) or not item.get("ip"):
-                    continue
-                ip = str(item["ip"]).strip()
-                port = int(item.get("port") or 443)
-                sni = str(item.get("sni") or "").strip()
-                if node_role == "ru_hub" and str(item.get("direction") or "").strip().lower() == "reverse":
-                    rk = (ip, sni)
-                    if rk not in seen_rev_keys:
-                        seen_rev_keys.add(rk)
-                        reverse_ru_bridges.append((
-                            item.get("name") or item.get("code") or bucket,
-                            item.get("code") or bucket,
-                            ip,
-                            port,
-                        ))
-                    continue
-                k_tp = (ip, port, sni)
-                if k_tp in seen_link_keys:
-                    continue
-                seen_link_keys.add(k_tp)
-                targets.append((
-                    item.get("name") or item.get("code") or bucket,
-                    item.get("code") or bucket,
-                    k_tp[0],
-                    k_tp[1],
-                    k_tp[2],
-                ))
-    except Exception:
-        pass
+try:
+    links = load_safe_json_dict(links_path)
+    if node_role == "ru_hub":
+        link_groups = [
+            ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
+            ("bi", ((links.get("bi") or {}).get("bridges") if isinstance(links.get("bi"), dict) else None)),
+        ]
+    else:
+        link_groups = [
+            ("exit_nodes", links.get("exit_nodes")),
+            ("reverse_targets", links.get("reverse_targets")),
+        ]
+    seen_link_keys = set()
+    seen_rev_keys = set()
+    for bucket, items in link_groups:
+        for item in (items or []):
+            if not isinstance(item, dict) or not item.get("ip"):
+                continue
+            ip = str(item["ip"]).strip()
+            port = int(item.get("port") or 443)
+            sni = str(item.get("sni") or "").strip()
+            if node_role == "ru_hub" and str(item.get("direction") or "").strip().lower() == "reverse":
+                rk = (ip, sni)
+                if rk not in seen_rev_keys:
+                    seen_rev_keys.add(rk)
+                    reverse_ru_bridges.append((
+                        item.get("name") or item.get("code") or bucket,
+                        item.get("code") or bucket,
+                        ip,
+                        port,
+                    ))
+                continue
+            k_tp = (ip, port, sni)
+            if k_tp in seen_link_keys:
+                continue
+            seen_link_keys.add(k_tp)
+            targets.append((
+                item.get("name") or item.get("code") or bucket,
+                item.get("code") or bucket,
+                k_tp[0],
+                k_tp[1],
+                k_tp[2],
+            ))
+except Exception:
+    pass
 for name, code, ip, port in reverse_ru_bridges:
     print(f"REV\t{name}\t{code}\t{ip}\t{port}\treverse")
 ssl_ctx = ssl.create_default_context()
@@ -1171,20 +1171,11 @@ PYEOF
         local _cdn_entry
         while IFS= read -r _cdn_entry; do
             [[ -n "$_cdn_entry" ]] && cdn_entries+=("$_cdn_entry")
-        done < <(python3 - "${STATE_FILE:-/etc/just1knode/state.json}" "${XRAY_CONFIG:-/usr/local/etc/xray/config.json}" "$check_target" "$cdn_specs_json" <<'PYEOF' 2>/dev/null || true
+        done < <(PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${STATE_FILE:-/etc/just1knode/state.json}" "${XRAY_CONFIG:-/usr/local/etc/xray/config.json}" "$check_target" "$cdn_specs_json" <<'PYEOF' 2>/dev/null || true
 import json, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
-        st = json.load(f)
-except Exception:
-    st = {}
-if not isinstance(st, dict):
-    st = {}
-try:
-    with open(sys.argv[2], "r", encoding="utf-8") as f:
-        xcfg = json.load(f)
-except Exception:
-    xcfg = {}
+from safe_json import load_safe_json_dict
+st = load_safe_json_dict(sys.argv[1])
+xcfg = load_safe_json_dict(sys.argv[2])
 check_target = sys.argv[3]
 try:
     cdn_specs = json.loads(sys.argv[4])

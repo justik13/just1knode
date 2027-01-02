@@ -694,6 +694,8 @@ update_node() {
                         if [[ -d "${api_meta_backup}/state_dir" && -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
                             if [[ ! -d "${api_meta_backup}/state_dir/api" && -d "$api_state_dir_rb" ]]; then
                                 rm -rf "$api_state_dir_rb" 2>/dev/null || true
+                            elif [[ -d "$api_state_dir_rb" && ! -L "$api_state_dir_rb" ]]; then
+                                rm -f "${api_state_dir_rb}/idempotency.db" "${api_state_dir_rb}/idempotency.db-wal" "${api_state_dir_rb}/idempotency.db-shm" 2>/dev/null || true
                             fi
                             if ! cp -a "${api_meta_backup}/state_dir/." "${state_dir_rb}/" 2>/dev/null; then
                                 warn "Не удалось восстановить состояние ${state_dir_rb} из бэкапа!"

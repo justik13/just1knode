@@ -439,9 +439,9 @@ def build_xhttp_upstreams(xray_cfg: dict[str, Any]) -> str:
         lines.extend([
             f"upstream {name} {{",
             f"    server 127.0.0.1:{port_num};",
-            "    keepalive 32;",
-            "    keepalive_requests 10000;",
-            "    keepalive_timeout 60s;",
+            "    keepalive 64;",
+            "    keepalive_requests 50000;",
+            "    keepalive_timeout 120s;",
             "}",
             "",
         ])

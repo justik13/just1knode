@@ -3,6 +3,7 @@
 # JUST1KNODE - Библиотека управления состоянием узла (lib/state.sh)
 # =============================================================================
 
+JUST1KNODE_LIB_DIR="${JUST1KNODE_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)}"
 STATE_DIR="${STATE_DIR:-/etc/just1knode}"
 API_STATE_DIR="${API_STATE_DIR:-${STATE_DIR}/api}"
 STATE_FILE="${STATE_FILE:-${STATE_DIR}/state.json}"
@@ -395,6 +396,19 @@ try:
 except Exception:
     print(0)
 " "$STATE_FILE"
+}
+
+read_safe_json_file() {
+    local target_path="$1"
+    PYTHONPATH="${JUST1KNODE_LIB_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -c '
+import json, sys
+from safe_json import load_safe_json_dict
+print(json.dumps(load_safe_json_dict(sys.argv[1]), ensure_ascii=False))
+' "$target_path"
+}
+
+read_links_json() {
+    read_safe_json_file "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}"
 }
 
 save_links_json() {

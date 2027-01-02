@@ -33,15 +33,10 @@ _exit_node_show_hub_whitelist() {
     echo -e "  ${DIM:-}Порт 443 на Выходной НОДе закрыт от внешнего мира (Zero-Trust).${NC}"
     echo -e "  ${DIM:-}Разрешённые IP синхронизируются админкой бота в links.json:${NC}\n"
 
-    python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF'
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as fp:
-        lk = json.load(fp)
-except Exception:
-    lk = {}
-if not isinstance(lk, dict):
-    lk = {}
+    PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF'
+import sys
+from safe_json import load_safe_json_dict
+lk = load_safe_json_dict(sys.argv[1])
 ips = []
 for x in (lk.get("allowed_hub_ips") or []):
     s = x.get("ip") if isinstance(x, dict) else x
@@ -71,15 +66,10 @@ exit_node_menu() {
         domain="$(get_state_val "domain" "-")"
         abuse="$(get_state_val "abuse_protection" "disabled")"
         mod_cnt="$(count_enabled_modules)"
-        hubs_cnt="$(python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF' 2>/dev/null || echo "0"
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as fp:
-        lk = json.load(fp)
-except Exception:
-    lk = {}
-if not isinstance(lk, dict):
-    lk = {}
+        hubs_cnt="$(PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF' 2>/dev/null || echo "0"
+import sys
+from safe_json import load_safe_json_dict
+lk = load_safe_json_dict(sys.argv[1])
 ips = set()
 for x in (lk.get("allowed_hub_ips") or []):
     s = x.get("ip") if isinstance(x, dict) else x
