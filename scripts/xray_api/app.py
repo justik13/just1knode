@@ -1090,6 +1090,7 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
                     "sni": sni,
                     "tag": tag,
                     "tags": [tag],
+                    "reverse_tags": {tag} if direction == "reverse" else set(),
                     "_exit_keys": {exit_key},
                     "_conn_specs": [conn_spec],
                 }
@@ -1098,6 +1099,8 @@ def _collect_ru_hub_probe_targets(links: Dict[str, Any], configured_tags: set[st
                 and exit_key not in entry["_exit_keys"]
             ):
                 entry["tags"].append(tag)
+                if direction == "reverse":
+                    entry["reverse_tags"].add(tag)
                 entry["_exit_keys"].add(exit_key)
                 entry["_conn_specs"].append(conn_spec)
 
@@ -1307,10 +1310,29 @@ def _is_deterministic_local_probe_error(err: str | None) -> bool:
     return "Connection refused" in err
 
 
+def _is_disconnected_reverse_probe_error(err: str | None) -> bool:
+    """Detect immediate stream drops emitted by Xray when a reverse outTag is not connected."""
+    if not err:
+        return False
+    return any(
+        marker in err
+        for marker in (
+            "No HTTP response",
+            "EOF occurred in violation of protocol",
+            "SSLEOFError",
+            "Unexpected EOF",
+            "Connection reset",
+            "Broken pipe",
+        )
+    )
+
+
 async def _probe_target_with_confirmation(
     socks_port: int,
     tags: list[str],
     probe_urls: list[str],
+    *,
+    reverse_tags: set[str] | None = None,
 ) -> tuple[bool, str, int, int | None, str | None, bool, Dict[str, Dict[str, Any]]]:
     """Probe bridge exit candidates sequentially and collect per-exit status."""
     used_tag = tags[0] if tags else ""
@@ -1375,7 +1397,9 @@ async def _probe_target_with_confirmation(
                 break
             tag_err = p_err
             had_failure = True
-            if _is_deterministic_local_probe_error(p_err):
+            if _is_deterministic_local_probe_error(p_err) or (
+                reverse_tags and tag in reverse_tags and _is_disconnected_reverse_probe_error(p_err)
+            ):
                 break
 
         if tag_ok:
@@ -1446,6 +1470,7 @@ async def _run_bridge_probe_cycle() -> None:
             socks_port,
             tags,
             BRIDGE_PROBE_URLS,
+            reverse_tags=target.get("reverse_tags"),
         )
         if aborted or _is_apply_in_progress():
             return

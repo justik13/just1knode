@@ -162,7 +162,11 @@ EOF
         return 1
     fi
     systemctl enable nginx >/dev/null 2>&1 || true
-    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+    if [[ "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" != "1" ]]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+    else
+        JUST1KNODE_DEFERRED_NGINX_RELOAD=1
+    fi
     return 0
 }
 
@@ -243,6 +247,55 @@ _write_applied_xray_hash() {
         chmod 644 "$tmp_hash" 2>/dev/null || true
         mv -f "$tmp_hash" "$applied_hash_file" 2>/dev/null || rm -f "$tmp_hash" 2>/dev/null || true
     fi
+}
+
+_DEFERRED_NGX_ARGS=()
+JUST1KNODE_DEFERRED_NGINX_RELOAD=0
+JUST1KNODE_DEFERRED_NGINX_RESTART=0
+
+_restore_ngx_backups() {
+    local d="$1" hub_bak="$2" up_bak="$3" fb_bak="$4" api_bak="$5"
+    local had_hub="$6" had_up="$7" had_fb="$8"
+    [[ -n "$d" ]] || return 0
+    if [[ -n "$hub_bak" && -f "$hub_bak" ]]; then
+        cp -f "$hub_bak" "${d}/sites-available/just1k-ru-hub.conf" 2>/dev/null || true
+    fi
+    if [[ "$had_hub" == "true" && -f "${d}/sites-available/just1k-ru-hub.conf" ]]; then
+        ln -sf "${d}/sites-available/just1k-ru-hub.conf" "${d}/sites-enabled/just1k-ru-hub.conf" 2>/dev/null || true
+    elif [[ "$had_hub" == "false" ]]; then
+        rm -f "${d}/sites-enabled/just1k-ru-hub.conf" 2>/dev/null || true
+    fi
+    if [[ -n "$up_bak" && -f "$up_bak" ]]; then
+        cp -f "$up_bak" "${d}/conf.d/just1k-xhttp-upstreams.conf" 2>/dev/null || true
+    elif [[ "$had_up" == "false" ]]; then
+        rm -f "${d}/conf.d/just1k-xhttp-upstreams.conf" 2>/dev/null || true
+    fi
+    if [[ -n "$fb_bak" && -f "$fb_bak" ]]; then
+        cp -f "$fb_bak" "${d}/sites-available/just1k-fallback80.conf" 2>/dev/null || true
+    fi
+    if [[ "$had_fb" == "true" && -f "${d}/sites-available/just1k-fallback80.conf" ]]; then
+        ln -sf "${d}/sites-available/just1k-fallback80.conf" "${d}/sites-enabled/just1k-fallback80.conf" 2>/dev/null || true
+    elif [[ "$had_fb" == "false" ]]; then
+        rm -f "${d}/sites-enabled/just1k-fallback80.conf" 2>/dev/null || true
+    fi
+    if [[ -n "$api_bak" && -f "$api_bak" ]]; then
+        cp -f "$api_bak" "${d}/sites-available/just1k-vless-api.conf" 2>/dev/null || true
+    fi
+}
+
+_restore_deferred_ngx_backups() {
+    if [[ ${#_DEFERRED_NGX_ARGS[@]} -eq 8 ]]; then
+        _restore_ngx_backups "${_DEFERRED_NGX_ARGS[@]}"
+    fi
+}
+
+_cleanup_deferred_ngx_backups() {
+    if [[ ${#_DEFERRED_NGX_ARGS[@]} -eq 8 ]]; then
+        rm -f "${_DEFERRED_NGX_ARGS[1]}" "${_DEFERRED_NGX_ARGS[2]}" "${_DEFERRED_NGX_ARGS[3]}" "${_DEFERRED_NGX_ARGS[4]}" 2>/dev/null || true
+    fi
+    _DEFERRED_NGX_ARGS=()
+    JUST1KNODE_DEFERRED_NGINX_RELOAD=0
+    JUST1KNODE_DEFERRED_NGINX_RESTART=0
 }
 
 apply_v2_hub_configuration() {
@@ -351,30 +404,9 @@ apply_v2_hub_configuration() {
                 ensure_xray_config_permissions "$xray_cfg"
             fi
         fi
-        if [[ -n "$prev_ngx_hub_bak" && -f "$prev_ngx_hub_bak" ]]; then
-            cp -f "$prev_ngx_hub_bak" "${nginx_dir}/sites-available/just1k-ru-hub.conf" 2>/dev/null || true
-        fi
-        if [[ "$had_ngx_hub_enabled" == "true" && -f "${nginx_dir}/sites-available/just1k-ru-hub.conf" ]]; then
-            ln -sf "${nginx_dir}/sites-available/just1k-ru-hub.conf" "${nginx_dir}/sites-enabled/just1k-ru-hub.conf" 2>/dev/null || true
-        elif [[ "$had_ngx_hub_enabled" == "false" ]]; then
-            rm -f "${nginx_dir}/sites-enabled/just1k-ru-hub.conf" 2>/dev/null || true
-        fi
-        if [[ -n "$prev_ngx_up_bak" && -f "$prev_ngx_up_bak" ]]; then
-            cp -f "$prev_ngx_up_bak" "${nginx_dir}/conf.d/just1k-xhttp-upstreams.conf" 2>/dev/null || true
-        elif [[ "$had_ngx_up_conf" == "false" ]]; then
-            rm -f "${nginx_dir}/conf.d/just1k-xhttp-upstreams.conf" 2>/dev/null || true
-        fi
-        if [[ -n "$prev_ngx_fb_bak" && -f "$prev_ngx_fb_bak" ]]; then
-            cp -f "$prev_ngx_fb_bak" "${nginx_dir}/sites-available/just1k-fallback80.conf" 2>/dev/null || true
-        fi
-        if [[ "$had_ngx_fb_enabled" == "true" && -f "${nginx_dir}/sites-available/just1k-fallback80.conf" ]]; then
-            ln -sf "${nginx_dir}/sites-available/just1k-fallback80.conf" "${nginx_dir}/sites-enabled/just1k-fallback80.conf" 2>/dev/null || true
-        elif [[ "$had_ngx_fb_enabled" == "false" ]]; then
-            rm -f "${nginx_dir}/sites-enabled/just1k-fallback80.conf" 2>/dev/null || true
-        fi
-        if [[ -n "$prev_ngx_api_bak" && -f "$prev_ngx_api_bak" ]]; then
-            cp -f "$prev_ngx_api_bak" "${nginx_dir}/sites-available/just1k-vless-api.conf" 2>/dev/null || true
-        fi
+        _restore_ngx_backups \
+            "$nginx_dir" "$prev_ngx_hub_bak" "$prev_ngx_up_bak" "$prev_ngx_fb_bak" "$prev_ngx_api_bak" \
+            "$had_ngx_hub_enabled" "$had_ngx_up_conf" "$had_ngx_fb_enabled"
     }
 
     _cleanup_apply_backups() {
@@ -415,11 +447,13 @@ apply_v2_hub_configuration() {
 
     local effective_applied_hash="${applied_hash:-$xray_cfg_hash_before}"
     local xray_changed_or_stopped=0
+    local xray_restart_deferred=0
     if [[ -z "$effective_applied_hash" || -z "$xray_cfg_hash_after" || "$effective_applied_hash" != "$xray_cfg_hash_after" ]] || ! systemctl is-active --quiet xray; then
         xray_changed_or_stopped=1
     fi
     if [[ $xray_changed_or_stopped -eq 1 ]]; then
         if [[ "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" == "1" ]] && systemctl is-active --quiet xray 2>/dev/null; then
+            xray_restart_deferred=1
             log "Перезапуск Xray отложен до завершения обновления ядра."
         else
             if ! systemctl restart xray || ! systemctl is-active --quiet xray; then
@@ -437,17 +471,33 @@ apply_v2_hub_configuration() {
         _write_applied_xray_hash "$xray_cfg_hash_after"
     fi
 
-    if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]]; then
-        systemctl restart nginx 2>/dev/null || systemctl reload nginx 2>/dev/null || true
-    elif [[ -z "$nginx_cfg_hash_before" || "$nginx_cfg_hash_before" != "$nginx_cfg_hash_after" ]] || ! systemctl is-active --quiet nginx; then
-        systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+    local nginx_needs_reload=0
+    if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]] || [[ -z "$nginx_cfg_hash_before" || "$nginx_cfg_hash_before" != "$nginx_cfg_hash_after" ]] || ! systemctl is-active --quiet nginx; then
+        nginx_needs_reload=1
     fi
 
-    if [[ $xray_changed_or_stopped -eq 0 || "${JUST1KNODE_DEFER_XRAY_RESTART:-0}" != "1" ]]; then
+    if [[ $xray_restart_deferred -eq 1 ]]; then
+        local prev_deferred_reload="${JUST1KNODE_DEFERRED_NGINX_RELOAD:-0}"
+        local prev_deferred_restart="${JUST1KNODE_DEFERRED_NGINX_RESTART:-0}"
+        _cleanup_deferred_ngx_backups
+        _DEFERRED_NGX_ARGS=(
+            "$nginx_dir" "$prev_ngx_hub_bak" "$prev_ngx_up_bak" "$prev_ngx_fb_bak" "$prev_ngx_api_bak"
+            "$had_ngx_hub_enabled" "$had_ngx_up_conf" "$had_ngx_fb_enabled"
+        )
+        JUST1KNODE_DEFERRED_NGINX_RELOAD=$(( nginx_needs_reload || prev_deferred_reload ))
+        JUST1KNODE_DEFERRED_NGINX_RESTART=$(( ${NGINX_NEEDS_NOFILE_RESTART:-0} || prev_deferred_restart ))
+        rm -f "$prev_xray_cfg_bak" 2>/dev/null || true
+        log "Перезагрузка Nginx отложена до завершения обновления ядра Xray."
+    else
+        if [[ "${NGINX_NEEDS_NOFILE_RESTART:-0}" == "1" ]]; then
+            systemctl restart nginx 2>/dev/null || systemctl reload nginx 2>/dev/null || true
+        elif [[ $nginx_needs_reload -eq 1 ]]; then
+            systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+        fi
         ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
         ping_xray_api_health
+        _cleanup_apply_backups
     fi
-    _cleanup_apply_backups
 
     if declare -F deploy_geodata_update_timer >/dev/null 2>&1; then
         deploy_geodata_update_timer "$role" || true
