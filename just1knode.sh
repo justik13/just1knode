@@ -993,15 +993,15 @@ run_doctor() {
     if [[ "$role" == "ru_hub" || "$role" == "eu_hub" ]]; then
         log "7. Проверка доступности подключенных мостов и транзитных узлов (${role})..."
         local bridge_probe_res
-        bridge_probe_res=$(LINKS_JSON="$(read_links_json)" python3 - "$role" <<'PYEOF' 2>/dev/null || true
-import json, os, socket, ssl, sys, time
-node_role = sys.argv[1] if len(sys.argv) > 1 else ""
+        bridge_probe_res=$(PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" "$role" <<'PYEOF' 2>/dev/null || true
+import json, socket, ssl, sys, time
+from safe_json import load_safe_json_dict
+links_path = sys.argv[1] if len(sys.argv) > 1 else ""
+node_role = sys.argv[2] if len(sys.argv) > 2 else ""
 targets = []
 reverse_ru_bridges = []
 try:
-    links = json.loads(os.environ.get("LINKS_JSON") or "{}")
-    if not isinstance(links, dict):
-        links = {}
+    links = load_safe_json_dict(links_path)
     if node_role == "ru_hub":
         link_groups = [
             ("standard", ((links.get("standard") or {}).get("bridges") if isinstance(links.get("standard"), dict) else None)),
@@ -1171,20 +1171,11 @@ PYEOF
         local _cdn_entry
         while IFS= read -r _cdn_entry; do
             [[ -n "$_cdn_entry" ]] && cdn_entries+=("$_cdn_entry")
-        done < <(python3 - "${STATE_FILE:-/etc/just1knode/state.json}" "${XRAY_CONFIG:-/usr/local/etc/xray/config.json}" "$check_target" "$cdn_specs_json" <<'PYEOF' 2>/dev/null || true
+        done < <(PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${STATE_FILE:-/etc/just1knode/state.json}" "${XRAY_CONFIG:-/usr/local/etc/xray/config.json}" "$check_target" "$cdn_specs_json" <<'PYEOF' 2>/dev/null || true
 import json, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
-        st = json.load(f)
-except Exception:
-    st = {}
-if not isinstance(st, dict):
-    st = {}
-try:
-    with open(sys.argv[2], "r", encoding="utf-8") as f:
-        xcfg = json.load(f)
-except Exception:
-    xcfg = {}
+from safe_json import load_safe_json_dict
+st = load_safe_json_dict(sys.argv[1])
+xcfg = load_safe_json_dict(sys.argv[2])
 check_target = sys.argv[3]
 try:
     cdn_specs = json.loads(sys.argv[4])

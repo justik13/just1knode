@@ -12,15 +12,10 @@ _ru_hub_manage_bridges() {
         echo -e "  ${DIM:-}Связи настраиваются автоматически через админку бота (PUT /v1/node/links).${NC}"
         echo -e "  ${DIM:-}IP этого РУ ХАБа для белого списка на Зарубежном ХАБе:${NC} ${CYAN}${my_ip}${NC}\n"
 
-        LINKS_JSON="$(read_links_json)" python3 - <<'PYEOF'
-import json, os
-
-try:
-    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
-except Exception:
-    lk = {}
-if not isinstance(lk, dict):
-    lk = {}
+        PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF'
+import sys
+from safe_json import load_safe_json_dict
+lk = load_safe_json_dict(sys.argv[1])
 
 std = (lk.get("standard") or {}).get("bridges") or []
 bi = (lk.get("bi") or {}).get("bridges") or []
@@ -142,14 +137,10 @@ ru_hub_menu() {
         domain="$(get_state_val "domain" "-")"
         bot_dom="$(get_state_val "bot_domain" "-")"
         mod_cnt="$(count_enabled_modules)"
-        links_info="$(LINKS_JSON="$(read_links_json)" python3 - <<'PYEOF' 2>/dev/null || echo "0|0"
-import json, os
-try:
-    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
-except Exception:
-    lk = {}
-if not isinstance(lk, dict):
-    lk = {}
+        links_info="$(PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF' 2>/dev/null || echo "0|0"
+import sys
+from safe_json import load_safe_json_dict
+lk = load_safe_json_dict(sys.argv[1])
 std_cnt = len((lk.get("standard") or {}).get("bridges") or [])
 bi_cnt = len((lk.get("bi") or {}).get("bridges") or [])
 print(f"{std_cnt}|{bi_cnt}")

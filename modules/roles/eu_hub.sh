@@ -57,15 +57,11 @@ _eu_hub_show_ru_whitelist() {
     echo -e "    Bridge UUID: ${YELLOW}${t_uuid}${NC}\n"
 
     echo -e "  ${BOLD}Разрешённые IP РУ ХАБов (синхронизированы ботом в links.json):${NC}"
-    LINKS_JSON="$(read_links_json)" python3 - "$relay_port" <<'PYEOF'
-import json, os, sys
-try:
-    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
-except Exception:
-    lk = {}
-relay_port = sys.argv[1] if len(sys.argv) > 1 else "443"
-if not isinstance(lk, dict):
-    lk = {}
+    PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" "$relay_port" <<'PYEOF'
+import sys
+from safe_json import load_safe_json_dict
+lk = load_safe_json_dict(sys.argv[1])
+relay_port = sys.argv[2] if len(sys.argv) > 2 else "443"
 ips = []
 for x in (lk.get("allowed_ru_ips") or []):
     s = x.get("ip") if isinstance(x, dict) else x
@@ -215,13 +211,11 @@ _eu_hub_manage_exits() {
     while true; do
         clear
         title "ВЫХОДНЫЕ НОДЫ (links.json)"
-        LINKS_JSON="$(read_links_json)" python3 - <<'PYEOF'
-import json, os
-try:
-    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
-except Exception:
-    lk = {}
-ex_api = (lk.get("exit_nodes") or []) if isinstance(lk, dict) else []
+        PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF'
+import sys
+from safe_json import load_safe_json_dict
+lk = load_safe_json_dict(sys.argv[1])
+ex_api = lk.get("exit_nodes") or []
 
 print("  [Админка links.json — Выходные НОДЫ]:")
 if ex_api:
@@ -267,14 +261,10 @@ eu_hub_menu() {
         relay_port="$(_eu_hub_get_relay_port)"
         bridge_transport="$(_eu_hub_get_bridge_transport)"
         bridge_fp="$(_eu_hub_get_bridge_fp)"
-        counts="$(LINKS_JSON="$(read_links_json)" python3 - <<'PYEOF' 2>/dev/null || echo "0|0|0"
-import json, os
-try:
-    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
-except Exception:
-    lk = {}
-if not isinstance(lk, dict):
-    lk = {}
+        counts="$(PYTHONPATH="${JUST1KNODE_LIB_DIR:-${SCRIPT_DIR:-/opt/just1knode}/lib}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${LINKS_FILE:-${API_STATE_DIR:-${STATE_DIR:-/etc/just1knode}/api}/links.json}" <<'PYEOF' 2>/dev/null || echo "0|0|0"
+import sys
+from safe_json import load_safe_json_dict
+lk = load_safe_json_dict(sys.argv[1])
 ru = set()
 for x in (lk.get("allowed_ru_ips") or []):
     s = x.get("ip") if isinstance(x, dict) else x

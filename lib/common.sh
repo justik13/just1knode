@@ -791,16 +791,12 @@ heal_node_firewall_and_stealth() {
         local ip_cand
         while IFS= read -r ip_cand; do
             [[ -n "$ip_cand" ]] && allowed_ips+=("$ip_cand")
-        done < <(LINKS_JSON="$(read_safe_json_file "$links_file")" python3 -c '
-import ipaddress, json, os, sys
+        done < <(PYTHONPATH="${JUST1KNODE_LIB_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -c '
+import ipaddress, sys
+from safe_json import load_safe_json_dict
 
-mode = sys.argv[1]
-try:
-    lk = json.loads(os.environ.get("LINKS_JSON") or "{}")
-    if not isinstance(lk, dict):
-        lk = {}
-except Exception:
-    lk = {}
+lk = load_safe_json_dict(sys.argv[1])
+mode = sys.argv[2]
 seen = []
 
 def add_ip(v):
@@ -830,7 +826,7 @@ for item in (lk.get("incoming_hubs") or []):
 
 for ip in seen:
     print(ip)
-' "$mode" 2>/dev/null || true)
+' "$links_file" "$mode" 2>/dev/null || true)
 
         # Отзыв устаревших правил UFW этого типа (другой порт или IP больше нет в белом списке)
         local stale_nums=()
@@ -890,16 +886,11 @@ for ip in seen:
 
         if [[ -f "$state_file" ]]; then
             local missing_legacy_ips=""
-            missing_legacy_ips="$(LINKS_JSON="$(read_safe_json_file "$links_file")" STATE_JSON="$(read_safe_json_file "$state_file")" python3 -c '
-import json, os, sys
+            missing_legacy_ips="$(PYTHONPATH="${JUST1KNODE_LIB_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -c '
+import sys
+from safe_json import load_safe_json_dict
 
-mode = sys.argv[1]
-def parse_d(raw):
-    try:
-        d = json.loads(raw or "{}")
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+links_path, state_path, mode = sys.argv[1:4]
 
 def extract_ips(d, keys, arr_keys=()):
     res = set()
@@ -921,8 +912,8 @@ def extract_ips(d, keys, arr_keys=()):
                         res.add(s)
     return res
 
-lk = parse_d(os.environ.get("LINKS_JSON"))
-st = parse_d(os.environ.get("STATE_JSON"))
+lk = load_safe_json_dict(links_path)
+st = load_safe_json_dict(state_path)
 if mode == "eu_hub":
     lk_ips = extract_ips(lk, ("allowed_ru_ips",), ("incoming_hubs",))
     st_ips = extract_ips(st, ("allowed_ru_ips",))
@@ -932,7 +923,7 @@ else:
 missing = sorted(st_ips - lk_ips)
 if missing:
     print(", ".join(missing))
-' "$mode" 2>/dev/null || true)"
+' "$links_file" "$state_file" "$mode" 2>/dev/null || true)"
             if [[ -n "$missing_legacy_ips" ]]; then
                 warn "Фаервол UFW (${mode}): в state.json найдены legacy IP (${missing_legacy_ips}), отсутствующие в links.json. UFW опирается на links.json (SSOT бота) — проверьте связи в админке бота."
             fi

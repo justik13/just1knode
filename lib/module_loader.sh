@@ -220,12 +220,10 @@ is_any_child_module_enabled() {
 
     # Дополнительная проверка state.json на случай, если дочерний CDN-модуль сломан, но ещё числится включённым
     local cdn_active
-    cdn_active="$(python3 -c '
-import json, sys
-try:
-    mods = json.load(open(sys.argv[1], encoding="utf-8")).get("modules", {})
-except Exception:
-    mods = {}
+    cdn_active="$(PYTHONPATH="${JUST1KNODE_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)}${PYTHONPATH:+:${PYTHONPATH}}" python3 -c '
+import sys
+from safe_json import load_safe_json_dict
+mods = load_safe_json_dict(sys.argv[1]).get("modules", {})
 for k, v in (mods.items() if isinstance(mods, dict) else []):
     if k.startswith("cdn_") and isinstance(v, dict) and v.get("enabled") is True:
         print("1")
