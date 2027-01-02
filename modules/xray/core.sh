@@ -582,6 +582,8 @@ update_node() {
             local api_state_dir_rb="${API_STATE_DIR:-${state_dir_rb}/api}"
             local api_env_rb="${XRAY_API_CONFIG_ENV:-/etc/xray-api/config.env}"
             local api_unit_rb="${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/xray-api.service"
+            local apply_path_rb="${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-apply.path"
+            local apply_svc_rb="${SYSTEMD_SYSTEM_DIR:-/etc/systemd/system}/just1knode-apply.service"
             if [[ -d "${tmp_dir}/scripts/xray_api" && -d "$api_dir" ]]; then
                 if systemctl is-active --quiet xray-api 2>/dev/null; then
                     api_was_active=true
@@ -608,6 +610,8 @@ update_node() {
                 mkdir -p "$api_meta_backup"
                 [[ -f "$api_env_rb" ]] && cp -a "$api_env_rb" "${api_meta_backup}/config.env" 2>/dev/null || true
                 [[ -f "$api_unit_rb" ]] && cp -a "$api_unit_rb" "${api_meta_backup}/xray-api.service" 2>/dev/null || true
+                [[ -f "$apply_path_rb" ]] && cp -a "$apply_path_rb" "${api_meta_backup}/just1knode-apply.path" 2>/dev/null || true
+                [[ -f "$apply_svc_rb" ]] && cp -a "$apply_svc_rb" "${api_meta_backup}/just1knode-apply.service" 2>/dev/null || true
                 if [[ -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
                     mkdir -p "${api_meta_backup}/state_dir"
                     cp -a "${state_dir_rb}/." "${api_meta_backup}/state_dir/" 2>/dev/null || true
@@ -651,6 +655,8 @@ update_node() {
                         venv_backup=""
                     fi
                     if [[ -n "$api_meta_backup" && -d "$api_meta_backup" ]]; then
+                        local need_daemon_reload=0
+                        local apply_path_restored=0
                         if [[ -f "${api_meta_backup}/config.env" ]]; then
                             if ! cp -a "${api_meta_backup}/config.env" "$api_env_rb" 2>/dev/null; then
                                 warn "Не удалось восстановить ${api_env_rb} из бэкапа!"
@@ -662,8 +668,28 @@ update_node() {
                                 warn "Не удалось восстановить ${api_unit_rb} из бэкапа!"
                                 rb_ok=false
                             else
-                                systemctl daemon-reload 2>/dev/null || true
+                                need_daemon_reload=1
                             fi
+                        fi
+                        if [[ -f "${api_meta_backup}/just1knode-apply.path" ]]; then
+                            if ! cp -a "${api_meta_backup}/just1knode-apply.path" "$apply_path_rb" 2>/dev/null; then
+                                warn "Не удалось восстановить ${apply_path_rb} из бэкапа!"
+                                rb_ok=false
+                            else
+                                need_daemon_reload=1
+                                apply_path_restored=1
+                            fi
+                        fi
+                        if [[ -f "${api_meta_backup}/just1knode-apply.service" ]]; then
+                            if ! cp -a "${api_meta_backup}/just1knode-apply.service" "$apply_svc_rb" 2>/dev/null; then
+                                warn "Не удалось восстановить ${apply_svc_rb} из бэкапа!"
+                                rb_ok=false
+                            else
+                                need_daemon_reload=1
+                            fi
+                        fi
+                        if [[ $need_daemon_reload -eq 1 ]]; then
+                            systemctl daemon-reload 2>/dev/null || true
                         fi
                         if [[ -d "${api_meta_backup}/state_dir" && -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
                             if [[ ! -d "${api_meta_backup}/state_dir/api" && -d "$api_state_dir_rb" ]]; then
@@ -672,7 +698,12 @@ update_node() {
                             if ! cp -a "${api_meta_backup}/state_dir/." "${state_dir_rb}/" 2>/dev/null; then
                                 warn "Не удалось восстановить состояние ${state_dir_rb} из бэкапа!"
                                 rb_ok=false
+                            else
+                                chmod --reference="${api_meta_backup}/state_dir" "$state_dir_rb" 2>/dev/null || true
                             fi
+                        fi
+                        if [[ $apply_path_restored -eq 1 ]]; then
+                            systemctl restart just1knode-apply.path 2>/dev/null || true
                         fi
                     fi
                     ensure_xrayapi_user
