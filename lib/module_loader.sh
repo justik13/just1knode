@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-# JUST1KNODE v2 - Движок независимых транспортных модулей (Fault Isolation)
+# JUST1KNODE v2 - Загрузчик 4 фиксированных транспортных модулей
 # =============================================================================
 
+TRANSPORT_MODULE_IDS=("vless_tls" "vless_xhttp" "cdn_yandex" "cdn_turboflare")
 LOADED_TRANSPORT_MODULES=()
 BROKEN_MODULE_IDS=()
 BROKEN_MODULE_REASONS=()
@@ -17,8 +18,7 @@ _modules_transports_dir() {
 }
 
 is_module_broken() {
-    local target="$1"
-    local m
+    local target="$1" m
     for m in "${BROKEN_MODULE_IDS[@]}"; do
         [[ "$m" == "$target" ]] && return 0
     done
@@ -26,8 +26,7 @@ is_module_broken() {
 }
 
 get_broken_module_reason() {
-    local target="$1"
-    local idx
+    local target="$1" idx
     for ((idx = 0; idx < ${#BROKEN_MODULE_IDS[@]}; idx++)); do
         if [[ "${BROKEN_MODULE_IDS[$idx]}" == "$target" ]]; then
             echo "${BROKEN_MODULE_REASONS[$idx]}"
@@ -37,46 +36,42 @@ get_broken_module_reason() {
     return 1
 }
 
-_record_broken_module() {
-    local mod_id="$1"
-    local reason="$2"
-    reason="$(echo "$reason" | tr '\r\n' ' ' | sed -E 's/[[:space:]]+/ /g' | cut -c1-240)"
-    BROKEN_MODULE_IDS+=("$mod_id")
-    BROKEN_MODULE_REASONS+=("${reason:-Неизвестная ошибка модуля}")
-    if declare -F warn >/dev/null 2>&1; then
-        warn "Модуль '${mod_id}' изолирован из-за ошибки и не загружен: ${reason}"
-    fi
-}
-
 _persist_module_errors_json() {
-    local state_dir="${STATE_DIR:-/etc/just1knode}"
-    local err_file="${MODULE_ERRORS_FILE:-${state_dir}/module_errors.json}"
-    [[ -d "$state_dir" ]] || return 0
-    [[ -w "$state_dir" ]] || return 0
-
-    local args=()
-    local idx
+    local err_file="${MODULE_ERRORS_PATH:-${STATE_DIR:-/etc/just1knode}/module_errors.json}"
+    local err_dir
+    err_dir="$(dirname "$err_file")"
+    if [[ $EUID -ne 0 ]] || [[ ! -d "$err_dir" ]]; then
+        return 0
+    fi
+    local pairs=() idx
     for ((idx = 0; idx < ${#BROKEN_MODULE_IDS[@]}; idx++)); do
-        args+=("${BROKEN_MODULE_IDS[$idx]}" "${BROKEN_MODULE_REASONS[$idx]}")
+        pairs+=("${BROKEN_MODULE_IDS[$idx]}" "${BROKEN_MODULE_REASONS[$idx]}")
     done
-
-    python3 - "$err_file" "${args[@]}" <<'PYEOF' 2>/dev/null || true
+    python3 - "$err_file" "${pairs[@]}" <<'PYEOF' 2>/dev/null || true
 import json, os, sys, tempfile
-
-out_path = sys.argv[1]
+dst = sys.argv[1]
 items = sys.argv[2:]
-errors = {}
-for i in range(0, len(items) - 1, 2):
-    errors[items[i]] = items[i + 1]
-
-d = os.path.dirname(os.path.abspath(out_path))
-os.makedirs(d, exist_ok=True)
-fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
-with os.fdopen(fd, "w", encoding="utf-8") as f:
-    json.dump(errors, f, indent=2, ensure_ascii=False)
-    f.flush()
-os.chmod(tmp, 0o644)
-os.replace(tmp, out_path)
+payload = {items[i]: items[i + 1] for i in range(0, len(items) - 1, 2)}
+tmp_dir = os.path.dirname(dst) or "."
+fd, tmp_path = tempfile.mkstemp(prefix=".module_errors.", dir=tmp_dir)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        import grp
+        os.chown(tmp_path, -1, grp.getgrnam("xrayapi").gr_gid)
+        os.chmod(tmp_path, 0o640)
+    except (ImportError, KeyError, PermissionError, OSError):
+        os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, dst)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
 PYEOF
 }
 
@@ -85,164 +80,101 @@ load_all_transport_modules() {
     BROKEN_MODULE_IDS=()
     BROKEN_MODULE_REASONS=()
 
-    local t_dir
+    local t_dir mod_id mod_file spec_raw
     t_dir="$(_modules_transports_dir)"
-    if [[ ! -d "$t_dir" ]]; then
-        _persist_module_errors_json
-        return 0
-    fi
-
-    local mod_files=()
-    local f
-    while IFS= read -r f; do
-        [[ -n "$f" ]] && mod_files+=("$f")
-    done < <(find "$t_dir" -maxdepth 1 -type f -name '*.sh' 2>/dev/null | sort)
-
-    local mod_file mod_id syn_err sub_err meta_json spec_json kind
-    for mod_file in "${mod_files[@]}"; do
-        mod_id="$(basename "$mod_file" .sh)"
-        [[ "$mod_id" == _* ]] && continue
-        if [[ ! "$mod_id" =~ ^[a-z0-9_]+$ ]]; then
-            _record_broken_module "$mod_id" "Недопустимое имя файла модуля"
+    for mod_id in "${TRANSPORT_MODULE_IDS[@]}"; do
+        mod_file="${t_dir}/${mod_id}.sh"
+        if [[ ! -f "$mod_file" ]]; then
+            BROKEN_MODULE_IDS+=("$mod_id")
+            BROKEN_MODULE_REASONS+=("Файл модуля не найден: ${mod_file}")
             continue
         fi
-
-        if ! syn_err="$(bash -n "$mod_file" 2>&1)"; then
-            _record_broken_module "$mod_id" "Синтаксическая ошибка: ${syn_err}"
-            continue
-        fi
-
-        if ! sub_err="$(
-            (
-                set -e
-                # shellcheck source=/dev/null
-                source "$mod_file"
-                declare -F "${mod_id}_meta" >/dev/null
-                declare -F "${mod_id}_install" >/dev/null
-                declare -F "${mod_id}_uninstall" >/dev/null
-                declare -F "${mod_id}_status_label" >/dev/null
-            ) 2>&1
-        )"; then
-            _record_broken_module "$mod_id" "Ошибка контракта модуля: ${sub_err}"
-            continue
-        fi
-
         # shellcheck source=/dev/null
         if ! source "$mod_file"; then
-            _record_broken_module "$mod_id" "Ошибка загрузки (source)"
+            BROKEN_MODULE_IDS+=("$mod_id")
+            BROKEN_MODULE_REASONS+=("Ошибка загрузки (source)")
             continue
         fi
-
-        meta_json="$("${mod_id}_meta" 2>/dev/null || true)"
-        if ! kind="$(python3 -c '
-import json, sys
-m = json.loads(sys.argv[1])
-assert isinstance(m, dict)
-assert m.get("id") == sys.argv[2]
-print(m.get("kind", "transport"))
-' "$meta_json" "$mod_id" 2>/dev/null)"; then
-            _record_broken_module "$mod_id" "Некорректные метаданные (${mod_id}_meta)"
-            continue
-        fi
-
-        if [[ "$kind" == "cdn" ]]; then
+        if [[ "$mod_id" == cdn_* ]]; then
             if ! declare -F "${mod_id}_spec" >/dev/null 2>&1; then
-                _record_broken_module "$mod_id" "Отсутствует функция ${mod_id}_spec для CDN-модуля"
+                BROKEN_MODULE_IDS+=("$mod_id")
+                BROKEN_MODULE_REASONS+=("Отсутствует функция ${mod_id}_spec")
                 continue
             fi
-            spec_json="$("${mod_id}_spec" 2>/dev/null || true)"
-            if ! python3 -c '
-import json, sys
-s = json.loads(sys.argv[1])
-assert isinstance(s, dict)
-for req in ("port", "tag", "subpath", "upstream", "uplinkHTTPMethod", "uplinkDataPlacement", "xPaddingPlacement", "cidrs"):
-    assert req in s
-assert isinstance(s["cidrs"], list)
-' "$spec_json" 2>/dev/null; then
-                _record_broken_module "$mod_id" "Некорректная спецификация (${mod_id}_spec)"
+            spec_raw="$("${mod_id}_spec" 2>/dev/null || true)"
+            if [[ -z "$spec_raw" ]] || ! python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if isinstance(d, dict) and bool(d) else 1)' "$spec_raw" 2>/dev/null; then
+                BROKEN_MODULE_IDS+=("$mod_id")
+                BROKEN_MODULE_REASONS+=("Невалидный JSON из ${mod_id}_spec")
                 continue
             fi
         fi
-
         LOADED_TRANSPORT_MODULES+=("$mod_id")
     done
-
     _persist_module_errors_json
     return 0
 }
 
 get_module_meta_field() {
-    local mod_id="$1"
-    local field="$2"
-    local default_val="${3:-}"
-    if ! declare -F "${mod_id}_meta" >/dev/null 2>&1; then
-        echo "$default_val"
-        return 0
-    fi
-    local meta_json
-    meta_json="$("${mod_id}_meta" 2>/dev/null || echo "{}")"
-    python3 -c '
-import json, sys
-try:
-    m = json.loads(sys.argv[1])
-    val = m.get(sys.argv[2])
-    if val is None:
-        print(sys.argv[3])
-    elif isinstance(val, list):
-        print(",".join(str(x) for x in val))
-    elif isinstance(val, bool):
-        print("true" if val else "false")
-    else:
-        print(val)
-except Exception:
-    print(sys.argv[3])
-' "$meta_json" "$field" "$default_val" 2>/dev/null || echo "$default_val"
+    local mod_id="$1" field="$2" default_val="${3:-}"
+    case "${mod_id}:${field}" in
+        vless_tls:id) echo "vless_tls" ;;
+        vless_tls:kind) echo "transport" ;;
+        vless_tls:parent) echo "" ;;
+        vless_tls:label) echo "VLESS TLS" ;;
+        vless_tls:roles) echo "ru_hub" ;;
+        vless_tls:order) echo "10" ;;
+        vless_xhttp:id) echo "vless_xhttp" ;;
+        vless_xhttp:kind) echo "transport" ;;
+        vless_xhttp:parent) echo "" ;;
+        vless_xhttp:label) echo "VLESS XHTTP (Базовый)" ;;
+        vless_xhttp:roles) echo "ru_hub" ;;
+        vless_xhttp:order) echo "20" ;;
+        cdn_yandex:id) echo "cdn_yandex" ;;
+        cdn_yandex:kind) echo "cdn" ;;
+        cdn_yandex:parent) echo "vless_xhttp" ;;
+        cdn_yandex:label) echo "Yandex CDN" ;;
+        cdn_yandex:roles) echo "ru_hub" ;;
+        cdn_yandex:order) echo "21" ;;
+        cdn_turboflare:id) echo "cdn_turboflare" ;;
+        cdn_turboflare:kind) echo "cdn" ;;
+        cdn_turboflare:parent) echo "vless_xhttp" ;;
+        cdn_turboflare:label) echo "TurboFlare" ;;
+        cdn_turboflare:roles) echo "ru_hub" ;;
+        cdn_turboflare:order) echo "22" ;;
+        *) echo "$default_val" ;;
+    esac
 }
 
 get_child_modules_for() {
-    local parent_id="$1"
-    local m p_val
+    local parent_id="$1" m
     for m in "${LOADED_TRANSPORT_MODULES[@]}"; do
-        p_val="$(get_module_meta_field "$m" "parent" "")"
-        [[ "$p_val" == "$parent_id" ]] && echo "$m"
+        [[ "$(get_module_meta_field "$m" "parent" "")" == "$parent_id" ]] && echo "$m"
     done
 }
 
 is_any_child_module_enabled() {
     local parent_id="$1"
-    local m
-    while IFS= read -r m; do
-        [[ -z "$m" ]] && continue
-        if is_module_enabled "$m"; then
-            return 0
-        fi
-    done < <(get_child_modules_for "$parent_id")
-
-    # Дополнительная проверка state.json на случай, если дочерний CDN-модуль сломан, но ещё числится включённым
-    local cdn_active
-    cdn_active="$(PYTHONPATH="${JUST1KNODE_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)}${PYTHONPATH:+:${PYTHONPATH}}" python3 -c '
+    [[ "$parent_id" == "vless_xhttp" ]] || return 1
+    local state_file="${STATE_FILE:-/etc/just1knode/state.json}"
+    [[ -f "$state_file" ]] || return 1
+    PYTHONPATH="${JUST1KNODE_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)}${PYTHONPATH:+:${PYTHONPATH}}" python3 -c '
 import sys
 from safe_json import load_safe_json_dict
 mods = load_safe_json_dict(sys.argv[1]).get("modules", {})
-for k, v in (mods.items() if isinstance(mods, dict) else []):
-    if k.startswith("cdn_") and isinstance(v, dict) and v.get("enabled") is True:
-        print("1")
-        sys.exit(0)
-print("0")
-' "${STATE_FILE:-/etc/just1knode/state.json}" 2>/dev/null || echo "0")"
-    [[ "$cdn_active" == "1" ]]
+if isinstance(mods, dict):
+    for k, v in mods.items():
+        if str(k).startswith("cdn_") and isinstance(v, dict) and v.get("enabled") is True:
+            sys.exit(0)
+sys.exit(1)
+' "$state_file" 2>/dev/null
 }
 
 export_loaded_cdn_specs_json() {
-    local pairs=()
-    local m kind spec_json
+    local pairs=() m spec_json
     for m in "${LOADED_TRANSPORT_MODULES[@]}"; do
-        kind="$(get_module_meta_field "$m" "kind" "transport")"
-        if [[ "$kind" == "cdn" ]] && declare -F "${m}_spec" >/dev/null 2>&1; then
+        if [[ "$(get_module_meta_field "$m" "kind" "transport")" == "cdn" ]] && declare -F "${m}_spec" >/dev/null 2>&1; then
             spec_json="$("${m}_spec" 2>/dev/null || true)"
-            if [[ -n "$spec_json" ]]; then
-                pairs+=("$m" "$spec_json")
-            fi
+            [[ -n "$spec_json" ]] && pairs+=("$m" "$spec_json")
         fi
     done
     python3 - "${pairs[@]}" <<'PYEOF'
@@ -256,6 +188,18 @@ for i in range(0, len(items) - 1, 2):
         continue
 print(json.dumps(specs, ensure_ascii=False))
 PYEOF
+}
+
+_get_module_raw_json() {
+    local mod_key="$1"
+    python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        print(json.dumps(json.load(f).get("modules", {}).get(sys.argv[2], {})))
+except Exception:
+    print("{}")
+' "$STATE_FILE" "$mod_key" 2>/dev/null || echo "{}"
 }
 
 # Общие обработчики жизненного цикла CDN-модулей (параметризованные через <id>_spec)
@@ -294,17 +238,17 @@ cdn_module_install() {
 
     local spec_json label port tag def_primary
     spec_json="$("${mod_key}_spec" 2>/dev/null || echo "{}")"
-    read -r label port tag def_primary < <(python3 -c '
+    IFS=$'\t' read -r label port tag def_primary < <(python3 -c '
 import json, sys
 s = json.loads(sys.argv[1])
 print(
-    str(s.get("label") or sys.argv[2]).replace(" ", "_"),
+    str(s.get("label") or sys.argv[2]),
     int(s.get("port") or 8003),
     str(s.get("tag") or "just1k-wl-default"),
     "1" if s.get("primary_cdn_default") else "0",
+    sep="\t",
 )
 ' "$spec_json" "$mod_key" 2>/dev/null)
-    label="${label//_/ }"
 
     local def_cdn_dom input_cdn_dom=""
     def_cdn_dom="$(get_module_val "$mod_key" "cdn_domain" "")"
@@ -324,18 +268,9 @@ print(
         return 1
     fi
 
-    local prev_json prev_root_cdn
-    prev_json="$(python3 -c '
-import json, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
-        print(json.dumps(json.load(f).get("modules", {}).get(sys.argv[2], {})))
-except Exception:
-    print("{}")
-' "$STATE_FILE" "$mod_key" 2>/dev/null || echo "{}")"
+    local prev_json prev_root_cdn mod_json
+    prev_json="$(_get_module_raw_json "$mod_key")"
     prev_root_cdn="$(get_state_val "cdn_domain" "")"
-
-    local mod_json
     mod_json="$(python3 -c 'import json,sys; print(json.dumps({"enabled": True, "provider": sys.argv[1], "port": int(sys.argv[2]), "tag": sys.argv[3], "cdn_domain": sys.argv[4]}))' "$mod_key" "$port" "$tag" "$input_cdn_dom")"
     set_module_config "$mod_key" "$mod_json"
 
@@ -367,17 +302,8 @@ cdn_module_uninstall() {
         return 0
     fi
 
-    local prev_json
-    prev_json="$(python3 -c '
-import json, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
-        print(json.dumps(json.load(f).get("modules", {}).get(sys.argv[2], {})))
-except Exception:
-    print("{}")
-' "$STATE_FILE" "$mod_key" 2>/dev/null || echo "{}")"
-
-    local prev_root_cdn next_root_cdn
+    local prev_json prev_root_cdn next_root_cdn
+    prev_json="$(_get_module_raw_json "$mod_key")"
     prev_root_cdn="$(get_state_val "cdn_domain" "")"
 
     remove_module_config "$mod_key"
