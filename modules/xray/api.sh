@@ -386,10 +386,8 @@ harden_node_permissions() {
         done
         if [[ $has_xrayapi -eq 1 ]]; then
             find "${api_state_dir}" -maxdepth 1 -type f -name "*.lock" -exec chown -h root:xrayapi {} + 2>/dev/null || true
-            find "${api_state_dir}" -maxdepth 1 -type f -name "idempotency.db*" -exec chown -h root:xrayapi {} + 2>/dev/null || true
         fi
         find "${api_state_dir}" -maxdepth 1 -type f -name "*.lock" -exec chmod 660 {} + 2>/dev/null || true
-        find "${api_state_dir}" -maxdepth 1 -type f -name "idempotency.db*" -exec chmod 660 {} + 2>/dev/null || true
     fi
 }
 
