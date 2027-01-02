@@ -612,6 +612,7 @@ update_node() {
                 [[ -f "$api_unit_rb" ]] && cp -a "$api_unit_rb" "${api_meta_backup}/xray-api.service" 2>/dev/null || true
                 [[ -f "$apply_path_rb" ]] && cp -a "$apply_path_rb" "${api_meta_backup}/just1knode-apply.path" 2>/dev/null || true
                 [[ -f "$apply_svc_rb" ]] && cp -a "$apply_svc_rb" "${api_meta_backup}/just1knode-apply.service" 2>/dev/null || true
+                local idemp_rel=""
                 if [[ -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
                     mkdir -p "${api_meta_backup}/state_dir"
                     tar -C "$state_dir_rb" \
@@ -621,13 +622,19 @@ update_node() {
                         --exclude='./api/idempotency.db' \
                         --exclude='./api/idempotency.db-wal' \
                         --exclude='./api/idempotency.db-shm' \
-                        -cf - . 2>/dev/null | tar -C "${api_meta_backup}/state_dir" -xpf - 2>/dev/null || true
-                    chmod --reference="$state_dir_rb" "${api_meta_backup}/state_dir" 2>/dev/null || true
-                    local _idemp_src="${api_state_dir_rb}/idempotency.db"
-                    if [[ -f "$_idemp_src" && ! -L "$_idemp_src" ]]; then
-                        local _idemp_dst="${api_meta_backup}/state_dir/api/idempotency.db"
-                        mkdir -p "$(dirname "$_idemp_dst")" 2>/dev/null || true
-                        if ! python3 - "$_idemp_src" "$_idemp_dst" <<'PYEOF' 2>/dev/null
+                        -cf - . 2>/dev/null | tar -C "${api_meta_backup}/state_dir" -xpf - 2>/dev/null
+                    local -a _tar_rc=( "${PIPESTATUS[@]}" )
+                    if [[ "${_tar_rc[0]:-1}" -ne 0 || "${_tar_rc[1]:-1}" -ne 0 ]]; then
+                        rm -rf "${api_meta_backup}/state_dir" 2>/dev/null || true
+                        warn "Не удалось создать снимок ${state_dir_rb} (tar rc=${_tar_rc[*]})."
+                    else
+                        chmod --reference="$state_dir_rb" "${api_meta_backup}/state_dir" 2>/dev/null || true
+                        local _idemp_src="${api_state_dir_rb}/idempotency.db"
+                        if [[ -f "$_idemp_src" && ! -L "$_idemp_src" && "$_idemp_src" == "${state_dir_rb}/"* ]]; then
+                            idemp_rel="${_idemp_src#"${state_dir_rb}/"}"
+                            local _idemp_dst="${api_meta_backup}/state_dir/${idemp_rel}"
+                            mkdir -p "$(dirname "$_idemp_dst")" 2>/dev/null || true
+                            if ! python3 - "$_idemp_src" "$_idemp_dst" <<'PYEOF' 2>/dev/null
 import os, sqlite3, sys
 src_path, dst_path = sys.argv[1], sys.argv[2]
 src = sqlite3.connect(src_path, timeout=10.0)
@@ -641,11 +648,12 @@ finally:
     src.close()
 os.chmod(dst_path, 0o660)
 PYEOF
-                        then
-                            rm -f "$_idemp_dst" "${_idemp_dst}-wal" "${_idemp_dst}-shm" 2>/dev/null || true
-                            warn "Не удалось создать консистентный снимок SQLite ${_idemp_src}; обновление продолжено без бэкапа idempotency.db."
-                        else
-                            chown --reference="$_idemp_src" "$_idemp_dst" 2>/dev/null || true
+                            then
+                                rm -f "$_idemp_dst" "${_idemp_dst}-wal" "${_idemp_dst}-shm" 2>/dev/null || true
+                                warn "Не удалось создать консистентный снимок SQLite ${_idemp_src}; обновление продолжено без бэкапа idempotency.db."
+                            else
+                                chown --reference="$_idemp_src" "$_idemp_dst" 2>/dev/null || true
+                            fi
                         fi
                     fi
                 fi
@@ -727,7 +735,7 @@ PYEOF
                         if [[ -d "${api_meta_backup}/state_dir" && -d "$state_dir_rb" && ! -L "$state_dir_rb" ]]; then
                             if [[ ! -d "${api_meta_backup}/state_dir/api" && -d "$api_state_dir_rb" ]]; then
                                 rm -rf "$api_state_dir_rb" 2>/dev/null || true
-                            elif [[ -d "$api_state_dir_rb" && ! -L "$api_state_dir_rb" && -f "${api_meta_backup}/state_dir/api/idempotency.db" ]]; then
+                            elif [[ -n "${idemp_rel:-}" && -d "$api_state_dir_rb" && ! -L "$api_state_dir_rb" && -f "${api_meta_backup}/state_dir/${idemp_rel}" ]]; then
                                 rm -f "${api_state_dir_rb}/idempotency.db" "${api_state_dir_rb}/idempotency.db-wal" "${api_state_dir_rb}/idempotency.db-shm" 2>/dev/null || true
                             fi
                             if ! cp -a "${api_meta_backup}/state_dir/." "${state_dir_rb}/" 2>/dev/null; then
@@ -993,6 +1001,12 @@ update_node_post() {
                 fi
                 if declare -F _cleanup_deferred_ngx_backups >/dev/null 2>&1; then
                     _cleanup_deferred_ngx_backups
+                fi
+                if declare -F ensure_xray_api_healthy >/dev/null 2>&1; then
+                    ensure_xray_api_healthy 1 || warn "Служба xray-api не ответила вовремя."
+                fi
+                if declare -F ping_xray_api_health >/dev/null 2>&1; then
+                    ping_xray_api_health
                 fi
             else
                 if declare -F _restore_deferred_ngx_backups >/dev/null 2>&1; then

@@ -597,7 +597,7 @@ def build_ru_hub_nginx(
             yandex_geo_entries = ["    default 0;"] + [f"    {cidr} 1;" for cidr in yandex_only_cidrs]
             v4_part = r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
             h_part = r"[0-9a-fA-F]{1,4}"
-            # Strict, linear-time (disjoint branches, no nested unbounded quantifiers) RFC 4291 IPv6 pattern.
+            # Strict, bounded (no nested unbounded quantifiers) RFC 4291 IPv6 pattern; '::' last.
             v6_part = (
                 rf"(?:{h_part}:){{7}}{h_part}"
                 rf"|(?:{h_part}:){{1,7}}:"
@@ -608,7 +608,6 @@ def build_ru_hub_nginx(
                 rf"|(?:{h_part}:){{2}}(?::{h_part}){{1,5}}"
                 rf"|{h_part}:(?::{h_part}){{1,6}}"
                 rf"|:(?::{h_part}){{1,7}}"
-                rf"|::"
                 rf"|(?:{h_part}:){{6}}{v4_part}"
                 rf"|(?:{h_part}:){{5}}:{v4_part}"
                 rf"|(?:{h_part}:){{4}}:(?:{h_part}:)?{v4_part}"
@@ -616,6 +615,7 @@ def build_ru_hub_nginx(
                 rf"|(?:{h_part}:){{2}}:(?:{h_part}:){{0,3}}{v4_part}"
                 rf"|{h_part}::(?:{h_part}:){{0,4}}{v4_part}"
                 rf"|::(?:{h_part}:){{0,5}}{v4_part}"
+                rf"|::"
             )
             geo_map_block += (
                 f"geo {geo_peer_var} $just1k_is_yandex_cdn_peer {{\n"
